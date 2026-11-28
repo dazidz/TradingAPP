@@ -83,6 +83,39 @@ def is_elite(sig):
     return "elite" in str(sig).lower()
 
 
+def infer_country(ticker: str, gettex_ticker: str = "", row_country=None) -> str:
+    """Ermittelt das Land aus der DB oder leitet es pragmatisch vom Ticker ab."""
+    if row_country and pd.notna(row_country) and str(row_country).strip():
+        return str(row_country).strip()
+
+    candidates = [str(ticker).strip().upper(), str(gettex_ticker).strip().upper()]
+    suffix_map = {
+        ".DE": "Deutschland",
+        ".F": "Deutschland",
+        ".PA": "Frankreich",
+        ".AS": "Niederlande",
+        ".MI": "Italien",
+        ".MC": "Spanien",
+        ".SW": "Schweiz",
+        ".L": "Großbritannien",
+        ".TO": "Kanada",
+        ".AX": "Australien",
+        ".T": "Japan",
+        ".HK": "Hongkong",
+    }
+    for cand in candidates:
+        if not cand:
+            continue
+        for suffix, country_name in suffix_map.items():
+            if cand.endswith(suffix):
+                return country_name
+
+    t = candidates[0]
+    if t and ("." not in t or t.endswith(".B") or t.endswith(".A")):
+        return "USA"
+    return "Unbekannt"
+
+
 # --- DATEN LADEN & VORBEREITEN (Basis für Diagramm & Tabellen) ---
 try:
     response = supabase.table("signals").select("*").execute()
@@ -142,7 +175,7 @@ try:
         df["current_price"] = df["ticker"].map(prices)
         df["exchange"] = df["ticker"].map(exchanges)
         df["entry_price_num"] = pd.to_numeric(df["entry_price"], errors="coerce")
-        
+
         # Exakte Performance seit Candle Time (Entry Price)
         df["Performance (%)"] = (
             (df["current_price"] - df["entry_price_num"]) / df["entry_price_num"]
@@ -204,7 +237,7 @@ try:
                 # Durchschnittliche Performance seit Candle Time pro Sektor (ohne NaNs!)
                 valid_perf = df_filtered.dropna(subset=["Performance (%)", "sector"])
                 valid_perf = valid_perf[valid_perf["sector"] != ""]
-                
+
                 perf_agg = (
                     valid_perf.groupby("sector")["Performance (%)"]
                     .mean()
@@ -534,10 +567,7 @@ try:
             try:
                 dip_response = (
                     supabase.table("watchlist")
-                    .select(
-                        "ticker, company_name, sector, gettex_ticker, current_price,"
-                        " ath, distance_from_ath, strategy_kategorie"
-                    )
+                    .select("*")
                     .lte("distance_from_ath", -20.0)
                     .neq("strategy_kategorie", "risk")
                     .order("distance_from_ath", desc=False)
@@ -548,16 +578,25 @@ try:
 
                 if dip_data:
                     df_dip = pd.DataFrame(dip_data)
-                    df_dip["Chart"] = df_dip["gettex_ticker"].apply(
+                    df_dip["Chart"] = df_dip.get("gettex_ticker", pd.Series(dtype=str)).apply(
                         lambda x: (
                             f"https://www.tradingview.com/chart/?symbol={x}" if x else ""
                         )
+                    )
+                    df_dip["country"] = df_dip.apply(
+                        lambda r: infer_country(
+                            r.get("ticker", ""),
+                            r.get("gettex_ticker", ""),
+                            r.get("country") or r.get("land"),
+                        ),
+                        axis=1,
                     )
 
                     dip_cols = [
                         "company_name",
                         "Chart",
                         "sector",
+                        "country",
                         "current_price",
                         "ath",
                         "distance_from_ath",
@@ -573,6 +612,7 @@ try:
                             "Link", display_text="📈 Öffnen"
                         ),
                         "sector": st.column_config.TextColumn("Sektor", disabled=True),
+                        "country": st.column_config.TextColumn("Land", disabled=True),
                         "current_price": st.column_config.NumberColumn(
                             "Aktueller Kurs", format="€%.2f"
                         ),
