@@ -41,7 +41,7 @@ def calc_investing_style_fv(info: dict, preis: float, fcf_per_share: float, wach
         pv_terminal = terminal_val / ((1.0 + r) ** 5)
         models.append(pv_fcf + pv_terminal)
 
-    # 2. Forward- & Trailing-KGV Multiple (konservativer Fair-P/E-Anchor = 16.5 + Wachstumsaufschlag)
+    # 2. Forward- & Trailing-KGV Multiple (konservativer Fair-P/E-Anchor = 15.0 + 0.5*g, max 22)
     fair_pe = min(15.0 + (wachstum_pct * 0.5), 22.0)
     t_eps = clean_float(info.get("trailingEps"), 0.0)
     f_eps = clean_float(info.get("forwardEps"), 0.0)
@@ -61,7 +61,7 @@ def calc_investing_style_fv(info: dict, preis: float, fcf_per_share: float, wach
         if equity_val > 0:
             models.append(equity_val / shares)
 
-    # 4. Kurs-Umsatz-Multiple (P/S = 2.0 als konservativer Qualitäts-Benchmark)
+    # 4. Kurs-Umsatz-Multiple (P/S = 2.0)
     rev_per_share = clean_float(info.get("revenuePerShare"), 0.0)
     if rev_per_share <= 0:
         total_rev = clean_float(info.get("totalRevenue"), 0.0)
@@ -70,18 +70,17 @@ def calc_investing_style_fv(info: dict, preis: float, fcf_per_share: float, wach
     if rev_per_share > 0:
         models.append(rev_per_share * 2.0)
 
-    # 5. Kurs-Buchwert-Modell (P/B = 2.5 für substanzstarke Werte)
+    # 5. Kurs-Buchwert-Modell (P/B = 2.5)
     book_val = clean_float(info.get("bookValue"), 0.0)
     if book_val > 0:
         models.append(book_val * 2.5)
 
-    # Plausibilitätsfilter für Teilmodelle (keine negativen oder absurden Werte)
+    # Plausibilitätsfilter für Teilmodelle
     valid_models = [m for m in models if (preis * 0.25) <= m <= (preis * 3.0)]
 
     if not valid_models:
         return preis
 
-    # Investing nutzt einen Konsens aus den gültigen Teilmodellen (Mittelwert aus Median & Durchschnitt)
     med = statistics.median(valid_models)
     avg = statistics.mean(valid_models)
     inv_fv = (med + avg) / 2.0
@@ -143,10 +142,8 @@ def fritz_run_daily_prep():
             if live_eps != 0:
                 eps = live_eps
 
-            # Analysten-Kursziel (targetMeanPrice) von yfinance abgreifen
             analyst_target = clean_float(info.get("targetMeanPrice"), 0.0)
 
-            # Free Cash Flow je Aktie berechnen
             try:
                 cf_stmt = stock.cashflow
                 if cf_stmt is not None and not cf_stmt.empty:
@@ -198,7 +195,6 @@ def fritz_run_daily_prep():
         # --- 5. INVESTING-STYLE MULTI-MODELL FAIR VALUE ---
         investing_fv = calc_investing_style_fv(info, preis, fcf_per_share, wachstum)
 
-        # Werte final absichern gegen NaN / inf
         preis = clean_float(preis, 0.0)
         fair_value = clean_float(fair_value, preis)
         investing_fv = clean_float(investing_fv, fair_value)
@@ -206,7 +202,6 @@ def fritz_run_daily_prep():
         eps = clean_float(eps, 0.0)
         fcf_per_share = clean_float(fcf_per_share, 0.0)
 
-        # Status festlegen
         if potential >= 30:
             status = "🟢 Stark Unterbewertet"
         elif potential >= 10:
@@ -229,6 +224,10 @@ def fritz_run_daily_prep():
             "fcf_aktie": round(fcf_per_share, 2),
             "updated_at": datetime.now().isoformat(),
         })
+
+    print("Anzahl Ergebnisse:", len(processed_results))
+    if processed_results:
+        print("Erster Datensatz:", processed_results[0])
 
     # 2. In die Supabase-Cache-Tabelle schreiben (in Chunks von 500)
     if processed_results:
