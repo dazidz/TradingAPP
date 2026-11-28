@@ -29,6 +29,40 @@ st.markdown(
 
 st.divider()
 
+
+def infer_country(ticker: str, gettex_ticker: str = "", row_country=None) -> str:
+    """Ermittelt das Land aus DB/Watchlist oder leitet es pragmatisch vom Ticker ab."""
+    if row_country and pd.notna(row_country) and str(row_country).strip():
+        return str(row_country).strip()
+
+    candidates = [str(ticker).strip().upper(), str(gettex_ticker).strip().upper()]
+    suffix_map = {
+        ".DE": "Deutschland",
+        ".F": "Deutschland",
+        ".PA": "Frankreich",
+        ".AS": "Niederlande",
+        ".MI": "Italien",
+        ".MC": "Spanien",
+        ".SW": "Schweiz",
+        ".L": "Großbritannien",
+        ".TO": "Kanada",
+        ".AX": "Australien",
+        ".T": "Japan",
+        ".HK": "Hongkong",
+    }
+    for cand in candidates:
+        if not cand:
+            continue
+        for suffix, country_name in suffix_map.items():
+            if cand.endswith(suffix):
+                return country_name
+
+    t = candidates[0]
+    if t and ("." not in t or t.endswith(".B") or t.endswith(".A")):
+        return "USA"
+    return "Unbekannt"
+
+
 # Daten laden und via Pandas-Merge zusammenführen
 try:
     with st.spinner("Lade aufbereitete Daten..."):
@@ -47,11 +81,15 @@ try:
             st.stop()
 
         df_watchlist = df_watchlist.rename(columns=lambda x: str(x).lower())
-        df_watchlist["ticker"] = df_watchlist["ticker"].astype(str).str.strip().str.upper()
+        df_watchlist["ticker"] = (
+            df_watchlist["ticker"].astype(str).str.strip().str.upper()
+        )
 
         if not df_cache.empty:
             df_cache = df_cache.rename(columns=lambda x: str(x).lower())
-            df_cache["ticker"] = df_cache["ticker"].astype(str).str.strip().str.upper()
+            df_cache["ticker"] = (
+                df_cache["ticker"].astype(str).str.strip().str.upper()
+            )
             df = pd.merge(
                 df_watchlist,
                 df_cache,
@@ -63,7 +101,7 @@ try:
             df = df_watchlist
             st.info(
                 "ℹ️ Fritz hat noch keine Cache-Daten hinterlegt. Führe einmal"
-                " `python employees_test/fritz.py` aus."
+                " `python -m employees_test.fritz` aus."
             )
 
 except Exception as e:
@@ -83,22 +121,55 @@ if not df.empty:
         (c for c in ["sector_watchlist", "sector", "sektor"] if c in df.columns),
         None,
     )
-    df["branchen_sektor"] = df[sector_col].fillna("Standard") if sector_col else "Standard"
+    df["sektor"] = df[sector_col].fillna("Standard") if sector_col else "Standard"
+
+    raw_gettex_col = next(
+        (
+            c
+            for c in ["gettex_ticker_watchlist", "gettex_ticker", "gettex_ticker_cache"]
+            if c in df.columns
+        ),
+        None,
+    )
+    df["gettex_ticker"] = (
+        df[raw_gettex_col].fillna("").astype(str).str.strip()
+        if raw_gettex_col
+        else ""
+    )
+
+    raw_country_col = next(
+        (
+            c
+            for c in ["country_watchlist", "country", "land_watchlist", "land"]
+            if c in df.columns
+        ),
+        None,
+    )
+    df["land"] = df.apply(
+        lambda r: infer_country(
+            r.get("ticker", ""),
+            r.get("gettex_ticker", ""),
+            r.get(raw_country_col) if raw_country_col else None,
+        ),
+        axis=1,
+    )
 
     fv_num = pd.to_numeric(df.get("fair_value"), errors="coerce")
     inv_num = pd.to_numeric(df.get("investing_fair_value"), errors="coerce")
     price_num = pd.to_numeric(df.get("aktueller_preis"), errors="coerce")
 
-    df["investing_fair_value"] = inv_num
-    # 2 Teile eigenes Modell + 1 Teil Investing-Modell / 3
-    df["kombi_fair_value"] = np.where(
+    df["aktueller_preis"] = price_num
+    df["fair_value"] = fv_num
+
+    # 2 Teile eigenes Modell + 1 Teil Investing-Modell / 3 -> daraus Kombi-Potenzial
+    kombi_fv = np.where(
         fv_num.notna() & inv_num.notna(),
         (2.0 * fv_num + 1.0 * inv_num) / 3.0,
         fv_num,
     )
     df["kombi_potential_pct"] = np.where(
-        price_num.notna() & (price_num > 0) & df["kombi_fair_value"].notna(),
-        ((df["kombi_fair_value"] - price_num) / price_num) * 100.0,
+        price_num.notna() & (price_num > 0) & pd.notna(kombi_fv),
+        ((kombi_fv - price_num) / price_num) * 100.0,
         np.nan,
     )
 
@@ -109,7 +180,7 @@ if not df.empty:
         t_symbol = f"GETTEX:{t}" if ":" not in t else t
         return f"https://www.tradingview.com/chart/?symbol={t_symbol}"
 
-    df["tradingview"] = df.apply(make_tv_link, axis=1)
+    df["chart"] = df.apply(make_tv_link, axis=1)
 
     status_col = "status" if "status" in df.columns else None
     if status_col:
@@ -126,44 +197,25 @@ if not df.empty:
     else:
         df_filtered = df
 
-    cols_to_drop = [
-        "id",
-        "id_watchlist",
-        "id_cache",
-        "added_at",
-        "strategy",
-        "strategy_type",
-        "strategy_kategorie",
-        "name",
-        "company_name",
-        "sector",
-        "sektor",
-        "sector_watchlist",
-        "sector_cache",
-        "gettex_ticker",
-    ]
-    df_display = df_filtered.drop(
-        columns=[col for col in cols_to_drop if col in df_filtered.columns]
-    )
-
-    preferred_order = [
+    target_cols = [
         "unternehmen",
-        "branchen_sektor",
+        "sektor",
+        "land",
         "aktueller_preis",
         "fair_value",
-        "investing_fair_value",
-        "kombi_fair_value",
         "potential_pct",
         "kombi_potential_pct",
         "status",
         "distance_from_ath",
-        "eps",
-        "fcf_aktie",
-        "tradingview",
+        "chart",
+        "ticker",
+        "gettex_ticker",
     ]
-    existing_cols = [col for col in preferred_order if col in df_display.columns]
-    other_cols = [col for col in df_display.columns if col not in existing_cols]
-    df_display = df_display[existing_cols + other_cols]
+    for col in target_cols:
+        if col not in df_filtered.columns:
+            df_filtered[col] = np.nan
+
+    df_display = df_filtered[target_cols]
 
     st.markdown("### 📊 Bewertungsübersicht")
 
@@ -173,16 +225,17 @@ if not df.empty:
         hide_index=True,
         column_config={
             "unternehmen": st.column_config.TextColumn("Unternehmen", width="medium"),
-            "branchen_sektor": st.column_config.TextColumn("Sektor"),
-            "aktueller_preis": st.column_config.NumberColumn("Kurs", format="€ %.2f"),
-            "fair_value": st.column_config.NumberColumn("Fair Value", format="€ %.2f"),
-            "investing_fair_value": st.column_config.NumberColumn(
-                "Investing FV", format="€ %.2f"
+            "sektor": st.column_config.TextColumn("Sektor"),
+            "land": st.column_config.TextColumn("Land"),
+            "aktueller_preis": st.column_config.NumberColumn(
+                "Aktueller Kurs", format="€ %.2f"
             ),
-            "kombi_fair_value": st.column_config.NumberColumn(
-                "Kombi FV (2:1)", format="€ %.2f"
+            "fair_value": st.column_config.NumberColumn(
+                "Fair Value", format="€ %.2f"
             ),
-            "potential_pct": st.column_config.NumberColumn("Potenzial", format="%.1f %%"),
+            "potential_pct": st.column_config.NumberColumn(
+                "Potenzial", format="%.1f %%"
+            ),
             "kombi_potential_pct": st.column_config.NumberColumn(
                 "Kombi-Potenzial", format="%.1f %%"
             ),
@@ -190,13 +243,9 @@ if not df.empty:
             "distance_from_ath": st.column_config.NumberColumn(
                 "Abstand ATH", format="%.1f %%"
             ),
-            "eps": st.column_config.NumberColumn("EPS", format="€ %.2f"),
-            "fcf_aktie": st.column_config.NumberColumn(
-                "FCF / Aktie", format="€ %.2f"
-            ),
-            "tradingview": st.column_config.LinkColumn(
-                "Chart", display_text="📈 TradingView"
-            ),
+            "chart": st.column_config.LinkColumn("Chart", display_text="📈 Öffnen"),
+            "ticker": st.column_config.TextColumn("Ticker"),
+            "gettex_ticker": st.column_config.TextColumn("Gettex Ticker"),
         },
     )
 else:

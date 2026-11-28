@@ -20,29 +20,31 @@ def clean_float(val, default=0.0):
         return default
 
 
-def calc_investing_style_fv(info: dict, preis: float, fcf_per_share: float, wachstum_pct: float) -> float:
+def calc_investing_style_fv(
+    info: dict, preis: float, fcf_per_share: float, wachstum_pct: float
+) -> float:
     """
-    Bildet den Investing.com Multi-Modell-Fair-Value nach (Konsens aus DCF, Multiples & Ertragswert).
-    Nutzt den bereinigten Median/Durchschnitt der gültigen Teilmodelle.
+    Bildet ein wachstumsorientiertes Multi-Modell im Stil von Investing ab
+    (DCF, P/E, EV/EBITDA, P/S, P/B) mit höherem Upside-Spielraum.
     """
     models = []
-    g = max(0.02, min(wachstum_pct / 100.0, 0.12))  # 2% bis 12% Wachstum
+    g = max(0.04, min(wachstum_pct / 100.0, 0.18))  # 4% bis 18% Wachstum
 
-    # 1. DCF-Modell (5-Jahres-Projektion + Terminal Value, Diskontierung r = 9.5%, Terminal g = 2.5%)
+    # 1. DCF-Modell (5-Jahres-Projektion + Terminal Value, r = 8.5%, Terminal g = 3.0%)
     if fcf_per_share > 0:
-        r = 0.095
-        tg = 0.025
+        r = 0.085
+        tg = 0.030
         pv_fcf = 0.0
         cf = fcf_per_share
-        for year in range(1, 6):
+        for _ in range(1, 6):
             cf *= (1.0 + g)
-            pv_fcf += cf / ((1.0 + r) ** year)
+            pv_fcf += cf / ((1.0 + r) ** _)
         terminal_val = (cf * (1.0 + tg)) / (r - tg)
         pv_terminal = terminal_val / ((1.0 + r) ** 5)
         models.append(pv_fcf + pv_terminal)
 
-    # 2. Forward- & Trailing-KGV Multiple (konservativer Fair-P/E-Anchor = 15.0 + 0.5*g, max 22)
-    fair_pe = min(15.0 + (wachstum_pct * 0.5), 22.0)
+    # 2. Forward- & Trailing-KGV Multiple (Wachstums-KGV bis 28)
+    fair_pe = min(18.0 + (wachstum_pct * 0.8), 28.0)
     t_eps = clean_float(info.get("trailingEps"), 0.0)
     f_eps = clean_float(info.get("forwardEps"), 0.0)
     if t_eps > 0:
@@ -50,42 +52,42 @@ def calc_investing_style_fv(info: dict, preis: float, fcf_per_share: float, wach
     if f_eps > 0:
         models.append(f_eps * fair_pe)
 
-    # 3. EV/EBITDA-Modell (Fair EV/EBITDA = 11.0 -> Equity Value = Fair EV + Cash - Debt)
+    # 3. EV/EBITDA-Modell (Fair EV/EBITDA = 13.5)
     ebitda = clean_float(info.get("ebitda"), 0.0)
     shares = clean_float(info.get("sharesOutstanding"), 0.0)
     total_cash = clean_float(info.get("totalCash"), 0.0)
     total_debt = clean_float(info.get("totalDebt"), 0.0)
     if ebitda > 0 and shares > 0:
-        fair_ev = ebitda * 11.0
+        fair_ev = ebitda * 13.5
         equity_val = fair_ev + total_cash - total_debt
         if equity_val > 0:
             models.append(equity_val / shares)
 
-    # 4. Kurs-Umsatz-Multiple (P/S = 2.0)
+    # 4. Kurs-Umsatz-Multiple (P/S = 3.0)
     rev_per_share = clean_float(info.get("revenuePerShare"), 0.0)
     if rev_per_share <= 0:
         total_rev = clean_float(info.get("totalRevenue"), 0.0)
         if total_rev > 0 and shares > 0:
             rev_per_share = total_rev / shares
     if rev_per_share > 0:
-        models.append(rev_per_share * 2.0)
+        models.append(rev_per_share * 3.0)
 
-    # 5. Kurs-Buchwert-Modell (P/B = 2.5)
+    # 5. Kurs-Buchwert-Modell (P/B = 3.5)
     book_val = clean_float(info.get("bookValue"), 0.0)
     if book_val > 0:
-        models.append(book_val * 2.5)
+        models.append(book_val * 3.5)
 
     # Plausibilitätsfilter für Teilmodelle
-    valid_models = [m for m in models if (preis * 0.25) <= m <= (preis * 3.0)]
+    valid_models = [m for m in models if (preis * 0.35) <= m <= (preis * 4.0)]
 
     if not valid_models:
-        return preis
+        return preis * 1.15
 
     med = statistics.median(valid_models)
     avg = statistics.mean(valid_models)
-    inv_fv = (med + avg) / 2.0
+    inv_fv = (med * 0.4) + (avg * 0.6)
 
-    return max(preis * 0.3, min(inv_fv, preis * 2.5))
+    return max(preis * 0.35, min(inv_fv, preis * 3.5))
 
 
 def fritz_run_daily_prep():
@@ -119,9 +121,16 @@ def fritz_run_daily_prep():
 
         ticker_clean = str(ticker).strip().upper()
         name = row.get("name") or row.get("company_name") or ticker_clean
-        sektor = row.get("strategy_kategorie") or row.get("sector") or row.get("sektor") or "Standard"
+        sektor = (
+            row.get("strategy_kategorie")
+            or row.get("sector")
+            or row.get("sektor")
+            or "Standard"
+        )
 
-        db_preis = clean_float(row.get("current_price") or row.get("aktueller_preis"), 0.0)
+        db_preis = clean_float(
+            row.get("current_price") or row.get("aktueller_preis"), 0.0
+        )
         eps = clean_float(row.get("eps"), 0.0)
         fcf_per_share = clean_float(row.get("fcf_je_aktie"), 0.0)
 
@@ -134,11 +143,15 @@ def fritz_run_daily_prep():
             stock = yf.Ticker(ticker_clean)
             info = stock.info or {}
 
-            live_preis = clean_float(info.get("currentPrice") or info.get("regularMarketPrice"), 0.0)
+            live_preis = clean_float(
+                info.get("currentPrice") or info.get("regularMarketPrice"), 0.0
+            )
             if live_preis > 0:
                 preis = live_preis
 
-            live_eps = clean_float(info.get("trailingEps") or info.get("forwardEps"), 0.0)
+            live_eps = clean_float(
+                info.get("trailingEps") or info.get("forwardEps"), 0.0
+            )
             if live_eps != 0:
                 eps = live_eps
 
@@ -147,7 +160,9 @@ def fritz_run_daily_prep():
             try:
                 cf_stmt = stock.cashflow
                 if cf_stmt is not None and not cf_stmt.empty:
-                    op_cf = clean_float(cf_stmt.loc["Operating Cash Flow"].iloc[0], 0.0)
+                    op_cf = clean_float(
+                        cf_stmt.loc["Operating Cash Flow"].iloc[0], 0.0
+                    )
                     capex = abs(
                         clean_float(cf_stmt.loc["Capital Expenditure"].iloc[0], 0.0)
                         if "Capital Expenditure" in cf_stmt.index
