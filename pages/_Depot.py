@@ -36,8 +36,40 @@ depot_tables = {
     "Risiko Depot": "risk_depot",
 }
 
+
+def infer_country(ticker: str, row_country=None, wl_country=None) -> str:
+    """Ermittelt das Land aus DB/Watchlist oder leitet es pragmatisch vom Ticker ab."""
+    for c in (row_country, wl_country):
+        if c and pd.notna(c) and str(c).strip():
+            return str(c).strip()
+
+    t = str(ticker).strip().upper()
+    suffix_map = {
+        ".DE": "Deutschland",
+        ".F": "Deutschland",
+        ".PA": "Frankreich",
+        ".AS": "Niederlande",
+        ".MI": "Italien",
+        ".MC": "Spanien",
+        ".SW": "Schweiz",
+        ".L": "Großbritannien",
+        ".TO": "Kanada",
+        ".AX": "Australien",
+        ".T": "Japan",
+        ".HK": "Hongkong",
+    }
+    for suffix, country_name in suffix_map.items():
+        if t.endswith(suffix):
+            return country_name
+
+    # US-Ticker haben typischerweise keinen Börsensuffix (oder nur Klassen-Punkt wie BRK.B / BF.A)
+    if "." not in t or t.endswith(".B") or t.endswith(".A"):
+        return "USA"
+    return "Unbekannt"
+
+
 # ==========================================
-# TAB 1: DIE AKTIVEN DEPOTS (MIT FAIR VALUE & SEKTOR-DIAGRAMM)
+# TAB 1: DIE AKTIVEN DEPOTS (MIT FAIR VALUE, SEKTOR- & LÄNDER-DIAGRAMM)
 # ==========================================
 with tab_depot:
     st.subheader("Aktive, offene Positionen & Live-Marktwerte")
@@ -52,22 +84,25 @@ with tab_depot:
     target_table = depot_tables[selected_depot_ui]
 
     try:
-        # Watchlist laden (für Namen und Sektoren)
+        # Watchlist laden (für Namen, Sektoren und optional Land)
+        ticker_to_name = {}
+        ticker_to_sector = {}
+        ticker_to_country = {}
         try:
-            wl_res = (
-                supabase.table("watchlist").select("ticker, company_name, sector").execute()
-            )
+            wl_res = supabase.table("watchlist").select("*").execute()
             watchlist_data = wl_res.data if wl_res.data else []
-            ticker_to_name = {item["ticker"]: item.get("company_name", item["ticker"]) for item in watchlist_data}
-            
-            # Sektor-Mapping aufbauen (unterstützt verschiedene Spaltennamen wie sector oder sektor)
-            ticker_to_sector = {}
             for item in watchlist_data:
-                s = item.get("sector") or item.get("sektor") or "Unbekannt"
-                ticker_to_sector[item["ticker"]] = s
+                t_key = item.get("ticker")
+                if not t_key:
+                    continue
+                ticker_to_name[t_key] = item.get("company_name") or item.get("name") or t_key
+                s = item.get("sector") or item.get("sektor") or item.get("strategy_kategorie") or "Unbekannt"
+                ticker_to_sector[t_key] = s
+                c = item.get("country") or item.get("land")
+                if c and pd.notna(c):
+                    ticker_to_country[t_key] = str(c).strip()
         except Exception:
-            ticker_to_name = {}
-            ticker_to_sector = {}
+            pass
 
         # Fair Value Cache laden
         try:
@@ -84,24 +119,31 @@ with tab_depot:
         if positions:
             df_pos = pd.DataFrame(positions)
 
-            tickers = df_pos["ticker"].unique().tolist()
+            tickers = df_pos["ticker"].dropna().unique().tolist()
             live_prices = {}
             if tickers:
-                df_hist = yf.download(
-                    tickers, period="1d", progress=False, auto_adjust=True
-                )
-                for t in tickers:
-                    try:
-                        if len(tickers) == 1:
-                            live_prices[t] = float(df_hist["Close"].iloc[-1])
-                        else:
-                            live_prices[t] = float(df_hist["Close"][t].iloc[-1])
-                    except Exception:
-                        live_prices[t] = 0.0
+                try:
+                    df_hist = yf.download(
+                        tickers, period="2d", progress=False, auto_adjust=True
+                    )
+                    for t in tickers:
+                        try:
+                            if len(tickers) == 1:
+                                series = df_hist["Close"].dropna()
+                            else:
+                                series = df_hist["Close"][t].dropna()
+                            val = float(series.iloc[-1]) if not series.empty else None
+                            if val is not None and pd.notna(val) and val > 0:
+                                live_prices[t] = val
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
 
             portfolio_data = []
-            total_value = 0
-            total_invested = 0
+            total_value = 0.0
+            total_invested = 0.0
+            fallback_tickers = []
 
             for _, row in df_pos.iterrows():
                 ticker = row["ticker"]
@@ -111,19 +153,34 @@ with tab_depot:
                 else:
                     company_name = db_unternehmen
 
-                # Sektor ermitteln (Fallback auf row oder Watchlist)
-                sector = row.get("sector") or row.get("sektor") or ticker_to_sector.get(ticker, "Unbekannt")
+                sector = (
+                    row.get("sector")
+                    or row.get("sektor")
+                    or ticker_to_sector.get(ticker, "Unbekannt")
+                )
+                country = infer_country(
+                    ticker,
+                    row_country=row.get("country") or row.get("land"),
+                    wl_country=ticker_to_country.get(ticker),
+                )
 
                 shares = float(row["anzahl"])
                 buy_price = float(row["buy_price"])
-                curr_price = live_prices.get(ticker, buy_price)
+
+                if ticker in live_prices:
+                    curr_price = live_prices[ticker]
+                    kurs_quelle = "🟢 Live"
+                else:
+                    curr_price = buy_price
+                    kurs_quelle = "⚠️ Einstiegskurs"
+                    fallback_tickers.append(f"{company_name} ({ticker})")
 
                 inv_val = shares * buy_price
                 curr_val = shares * curr_price
                 pnl_pct = (
                     ((curr_price - buy_price) / buy_price) * 100
                     if buy_price > 0
-                    else 0
+                    else 0.0
                 )
 
                 total_invested += inv_val
@@ -143,18 +200,27 @@ with tab_depot:
                     "Unternehmen": company_name,
                     "Ticker": ticker,
                     "Sektor": sector,
+                    "Land": country,
                     "Datum Einstieg": row.get("datum_einstieg", "N/A"),
                     "Anzahl": shares,
                     "Kaufpreis (€)": buy_price,
                     "Live-Kurs (€)": curr_price,
+                    "Kursbasis": kurs_quelle,
                     "Gesamtwert (€)": curr_val,
                     "Performance (%)": pnl_pct,
                 })
 
             total_pnl = total_value - total_invested
             total_pnl_pct = (
-                (total_pnl / total_invested) * 100 if total_invested > 0 else 0
+                (total_pnl / total_invested) * 100 if total_invested > 0 else 0.0
             )
+
+            if fallback_tickers:
+                st.info(
+                    "Für folgende Positionen lagen aktuell keine Live-Kurse vor – "
+                    "für Berechnung und Diagramme wurde der Einstiegskurs verwendet: "
+                    + ", ".join(sorted(set(fallback_tickers)))
+                )
 
             m1, m2, m3 = st.columns(3)
             m1.metric("Gesamtwert Depot", f"{total_value:,.2f} €")
@@ -167,32 +233,55 @@ with tab_depot:
 
             df_display = pd.DataFrame(portfolio_data)
 
-            # Sektor-Verteilung & Kreisdiagramm anzeigen
-            if not df_display.empty and "Sektor" in df_display.columns and "Gesamtwert (€)" in df_display.columns:
-                sector_df = df_display.groupby("Sektor")["Gesamtwert (€)"].sum().reset_index()
-                
-                col_chart, col_empty = st.columns([1.2, 1])
-                with col_chart:
+            # Sektor- & Länderverteilung als zwei Donut-Charts nebeneinander
+            if not df_display.empty and "Gesamtwert (€)" in df_display.columns:
+                col_sec, col_cnt = st.columns(2)
+
+                with col_sec:
                     st.markdown("#### 🥧 Sektorenverteilung (nach Gesamtwert)")
-                    fig = px.pie(
-                        sector_df, 
-                        names="Sektor", 
-                        values="Gesamtwert (€)", 
-                        hole=0.4, # Macht ein modernes Donut-Chart daraus
-                        color_discrete_sequence=px.colors.qualitative.Prism
+                    sector_df = (
+                        df_display.groupby("Sektor", as_index=False)["Gesamtwert (€)"]
+                        .sum()
+                        .sort_values("Gesamtwert (€)", ascending=False)
                     )
-                    fig.update_layout(margin=dict(t=10, b=10, l=10, r=10), height=300)
-                    st.plotly_chart(fig, use_container_width=True)
+                    fig_sec = px.pie(
+                        sector_df,
+                        names="Sektor",
+                        values="Gesamtwert (€)",
+                        hole=0.4,
+                        color_discrete_sequence=px.colors.qualitative.Prism,
+                    )
+                    fig_sec.update_traces(textposition="inside", textinfo="percent+label")
+                    fig_sec.update_layout(margin=dict(t=10, b=10, l=10, r=10), height=310)
+                    st.plotly_chart(fig_sec, use_container_width=True)
+
+                with col_cnt:
+                    st.markdown("#### 🌍 Länderverteilung (nach Gesamtwert)")
+                    country_df = (
+                        df_display.groupby("Land", as_index=False)["Gesamtwert (€)"]
+                        .sum()
+                        .sort_values("Gesamtwert (€)", ascending=False)
+                    )
+                    fig_cnt = px.pie(
+                        country_df,
+                        names="Land",
+                        values="Gesamtwert (€)",
+                        hole=0.4,
+                        color_discrete_sequence=px.colors.qualitative.Set2,
+                    )
+                    fig_cnt.update_traces(textposition="inside", textinfo="percent+label")
+                    fig_cnt.update_layout(margin=dict(t=10, b=10, l=10, r=10), height=310)
+                    st.plotly_chart(fig_cnt, use_container_width=True)
 
             st.divider()
-            
+
             # Fair Value Daten über den Ticker mergen
             if not df_fv.empty and "Ticker" in df_display.columns:
                 df_display = pd.merge(
-                    df_display, 
-                    df_fv.rename(columns={"ticker": "Ticker"}), 
-                    on="Ticker", 
-                    how="left"
+                    df_display,
+                    df_fv.rename(columns={"ticker": "Ticker"}),
+                    on="Ticker",
+                    how="left",
                 )
 
             st.dataframe(
@@ -200,6 +289,7 @@ with tab_depot:
                 column_config={
                     "Kaufpreis (€)": st.column_config.NumberColumn(format="%.2f €"),
                     "Live-Kurs (€)": st.column_config.NumberColumn(format="%.2f €"),
+                    "Kursbasis": st.column_config.TextColumn("Kursbasis"),
                     "Gesamtwert (€)": st.column_config.NumberColumn(format="%.2f €"),
                     "Performance (%)": st.column_config.NumberColumn(format="%.2f%%"),
                     "Anzahl": st.column_config.NumberColumn(format="%.4f"),
