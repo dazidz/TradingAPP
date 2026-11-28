@@ -1,4 +1,3 @@
-from datetime import datetime
 import numpy as np
 import pandas as pd
 import streamlit as st
@@ -25,23 +24,16 @@ except Exception as e:
 
 st.title("📐 Autonomer Fair Value Screener")
 st.markdown(
-    "Tagesaktuelle Bewertung des inneren Wertes (Graham & Buffett) – von Fritz im"
-    " Hintergrund aufbereitet – kombiniert mit dem Investing Fair Value (2:1)."
+    "Tagesaktuelle Bewertung des inneren Wertes (Graham/Buffett vs. Investing Multi-Modell, 2:1 gewichtet)."
 )
 
 st.divider()
 
-# Daten laden und zusammenführen
+# Daten laden und via Pandas-Merge zusammenführen
 try:
     with st.spinner("Lade aufbereitete Daten..."):
         res_watchlist = supabase.table("watchlist").select("*").execute()
         res_cache = supabase.table("fair_value_cache").select("*").execute()
-
-        try:
-            res_inv = supabase.table("investing_fair_values").select("ticker, investing_fair_value").execute()
-            df_inv = pd.DataFrame(res_inv.data) if res_inv.data else pd.DataFrame()
-        except Exception:
-            df_inv = pd.DataFrame()
 
         df_watchlist = (
             pd.DataFrame(res_watchlist.data) if res_watchlist.data else pd.DataFrame()
@@ -74,21 +66,6 @@ try:
                 " `python employees_test/fritz.py` aus."
             )
 
-        if not df_inv.empty and "ticker" in df_inv.columns:
-            df_inv = df_inv.rename(columns=lambda x: str(x).lower())
-            df_inv["ticker"] = df_inv["ticker"].astype(str).str.strip().str.upper()
-            df_inv["investing_fair_value_db"] = pd.to_numeric(
-                df_inv["investing_fair_value"], errors="coerce"
-            )
-            df = pd.merge(
-                df,
-                df_inv[["ticker", "investing_fair_value_db"]],
-                on="ticker",
-                how="left",
-            )
-        else:
-            df["investing_fair_value_db"] = np.nan
-
 except Exception as e:
     st.error(f"Fehler beim Laden der Daten: {e}")
     df = pd.DataFrame()
@@ -108,19 +85,12 @@ if not df.empty:
     )
     df["branchen_sektor"] = df[sector_col].fillna("Standard") if sector_col else "Standard"
 
-    # Investing Fair Value aus dedizierter Tabelle bevorzugen, sonst aus Cache
-    cache_inv = (
-        pd.to_numeric(df["investing_fair_value"], errors="coerce")
-        if "investing_fair_value" in df.columns
-        else pd.Series(np.nan, index=df.index)
-    )
-    df["investing_fair_value"] = df["investing_fair_value_db"].fillna(cache_inv)
-
     fv_num = pd.to_numeric(df.get("fair_value"), errors="coerce")
-    inv_num = pd.to_numeric(df["investing_fair_value"], errors="coerce")
+    inv_num = pd.to_numeric(df.get("investing_fair_value"), errors="coerce")
     price_num = pd.to_numeric(df.get("aktueller_preis"), errors="coerce")
 
-    # 2 Teile eigenes Modell + 1 Teil Investing / 3
+    df["investing_fair_value"] = inv_num
+    # 2 Teile eigenes Modell + 1 Teil Investing-Modell / 3
     df["kombi_fair_value"] = np.where(
         fv_num.notna() & inv_num.notna(),
         (2.0 * fv_num + 1.0 * inv_num) / 3.0,
@@ -171,7 +141,6 @@ if not df.empty:
         "sector_watchlist",
         "sector_cache",
         "gettex_ticker",
-        "investing_fair_value_db",
     ]
     df_display = df_filtered.drop(
         columns=[col for col in cols_to_drop if col in df_filtered.columns]
@@ -230,37 +199,5 @@ if not df.empty:
             ),
         },
     )
-
-    with st.expander("✏️ Investing Fair Value pflegen / speichern"):
-        ticker_list = sorted(df["ticker"].dropna().unique().tolist())
-        with st.form("investing_fv_form"):
-            c1, c2 = st.columns([2, 1])
-            with c1:
-                sel_ticker = st.selectbox("Ticker wählen", options=ticker_list)
-            with c2:
-                current_inv_val = df.loc[df["ticker"] == sel_ticker, "investing_fair_value"].dropna()
-                default_val = float(current_inv_val.iloc[0]) if not current_inv_val.empty else 0.0
-                inv_input = st.number_input(
-                    "Investing Fair Value (€)",
-                    min_value=0.0,
-                    value=default_val,
-                    step=0.5,
-                    format="%.2f",
-                )
-            submitted_inv = st.form_submit_button("In Supabase speichern")
-            if submitted_inv:
-                try:
-                    supabase.table("investing_fair_values").upsert(
-                        {
-                            "ticker": sel_ticker,
-                            "investing_fair_value": round(float(inv_input), 2),
-                            "updated_at": datetime.now().isoformat(),
-                        },
-                        on_conflict="ticker",
-                    ).execute()
-                    st.success(f"Investing Fair Value für {sel_ticker} gespeichert.")
-                    st.rerun()
-                except Exception as e:
-                    st.error(f"Fehler beim Speichern: {e}")
 else:
     st.warning("Keine Daten zur Anzeige verfügbar.")
