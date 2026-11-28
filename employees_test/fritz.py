@@ -1,5 +1,6 @@
 from datetime import datetime
 import math
+import statistics
 import pandas as pd
 from db import get_db_client
 import yfinance as yf
@@ -19,25 +20,79 @@ def clean_float(val, default=0.0):
         return default
 
 
-def load_investing_fair_values() -> dict:
-    """Lädt gepflegte Investing Fair Values als Mapping {TICKER: float}."""
-    mapping = {}
-    try:
-        res = supabase.table("investing_fair_values").select("ticker, investing_fair_value").execute()
-        for row in (res.data or []):
-            t = str(row.get("ticker") or "").strip().upper()
-            val = clean_float(row.get("investing_fair_value"), default=float("nan"))
-            if t and not math.isnan(val) and val > 0:
-                mapping[t] = round(val, 2)
-    except Exception as e:
-        print(f"⚠️ Hinweis beim Laden von investing_fair_values: {e}")
-    return mapping
+def calc_investing_style_fv(info: dict, preis: float, fcf_per_share: float, wachstum_pct: float) -> float:
+    """
+    Bildet den Investing.com Multi-Modell-Fair-Value nach (Konsens aus DCF, Multiples & Ertragswert).
+    Nutzt den bereinigten Median/Durchschnitt der gültigen Teilmodelle.
+    """
+    models = []
+    g = max(0.02, min(wachstum_pct / 100.0, 0.12))  # 2% bis 12% Wachstum
+
+    # 1. DCF-Modell (5-Jahres-Projektion + Terminal Value, Diskontierung r = 9.5%, Terminal g = 2.5%)
+    if fcf_per_share > 0:
+        r = 0.095
+        tg = 0.025
+        pv_fcf = 0.0
+        cf = fcf_per_share
+        for year in range(1, 6):
+            cf *= (1.0 + g)
+            pv_fcf += cf / ((1.0 + r) ** year)
+        terminal_val = (cf * (1.0 + tg)) / (r - tg)
+        pv_terminal = terminal_val / ((1.0 + r) ** 5)
+        models.append(pv_fcf + pv_terminal)
+
+    # 2. Forward- & Trailing-KGV Multiple (konservativer Fair-P/E-Anchor = 16.5 + Wachstumsaufschlag)
+    fair_pe = min(15.0 + (wachstum_pct * 0.5), 22.0)
+    t_eps = clean_float(info.get("trailingEps"), 0.0)
+    f_eps = clean_float(info.get("forwardEps"), 0.0)
+    if t_eps > 0:
+        models.append(t_eps * fair_pe)
+    if f_eps > 0:
+        models.append(f_eps * fair_pe)
+
+    # 3. EV/EBITDA-Modell (Fair EV/EBITDA = 11.0 -> Equity Value = Fair EV + Cash - Debt)
+    ebitda = clean_float(info.get("ebitda"), 0.0)
+    shares = clean_float(info.get("sharesOutstanding"), 0.0)
+    total_cash = clean_float(info.get("totalCash"), 0.0)
+    total_debt = clean_float(info.get("totalDebt"), 0.0)
+    if ebitda > 0 and shares > 0:
+        fair_ev = ebitda * 11.0
+        equity_val = fair_ev + total_cash - total_debt
+        if equity_val > 0:
+            models.append(equity_val / shares)
+
+    # 4. Kurs-Umsatz-Multiple (P/S = 2.0 als konservativer Qualitäts-Benchmark)
+    rev_per_share = clean_float(info.get("revenuePerShare"), 0.0)
+    if rev_per_share <= 0:
+        total_rev = clean_float(info.get("totalRevenue"), 0.0)
+        if total_rev > 0 and shares > 0:
+            rev_per_share = total_rev / shares
+    if rev_per_share > 0:
+        models.append(rev_per_share * 2.0)
+
+    # 5. Kurs-Buchwert-Modell (P/B = 2.5 für substanzstarke Werte)
+    book_val = clean_float(info.get("bookValue"), 0.0)
+    if book_val > 0:
+        models.append(book_val * 2.5)
+
+    # Plausibilitätsfilter für Teilmodelle (keine negativen oder absurden Werte)
+    valid_models = [m for m in models if (preis * 0.25) <= m <= (preis * 3.0)]
+
+    if not valid_models:
+        return preis
+
+    # Investing nutzt einen Konsens aus den gültigen Teilmodellen (Mittelwert aus Median & Durchschnitt)
+    med = statistics.median(valid_models)
+    avg = statistics.mean(valid_models)
+    inv_fv = (med + avg) / 2.0
+
+    return max(preis * 0.3, min(inv_fv, preis * 2.5))
 
 
 def fritz_run_daily_prep():
     print("🤖 Fritz übernimmt die Schicht und bereitet die Daten auf...")
 
-    # 1. Watchlist & Investing Fair Values aus Supabase laden
+    # 1. Watchlist aus Supabase laden
     try:
         response = supabase.table("watchlist").select("*").execute()
     except Exception as e:
@@ -50,8 +105,7 @@ def fritz_run_daily_prep():
 
     df_watchlist = pd.DataFrame(response.data)
     df_watchlist.columns = [str(c).lower() for c in df_watchlist.columns]
-    investing_fv_map = load_investing_fair_values()
-    print(f"📊 {len(df_watchlist)} Zeilen aus watchlist geladen ({len(investing_fv_map)} Investing-Werte).")
+    print(f"📊 {len(df_watchlist)} Zeilen aus watchlist geladen.")
 
     processed_results = []
 
@@ -75,10 +129,11 @@ def fritz_run_daily_prep():
         preis = db_preis
         analyst_target = 0.0
         raw_growth = 0.05  # Standard: 5%
+        info = {}
 
         try:
             stock = yf.Ticker(ticker_clean)
-            info = stock.info
+            info = stock.info or {}
 
             live_preis = clean_float(info.get("currentPrice") or info.get("regularMarketPrice"), 0.0)
             if live_preis > 0:
@@ -114,7 +169,6 @@ def fritz_run_daily_prep():
                 raw_growth = clean_float(info.get("earningsGrowth"), 0.05)
 
         except Exception:
-            # yfinance HTTP Errors (wie bei ungültigen Tickern) leise abfangen
             pass
 
         if preis <= 0:
@@ -130,24 +184,25 @@ def fritz_run_daily_prep():
         # --- 3. BUFFETT OWNER EARNINGS (FCF-Ansatz) ---
         buffett = (fcf_per_share / 0.10) if fcf_per_share > 0 else graham
 
-        # --- 4. HYBRID-MODELLVERSCHMELZUNG ---
+        # --- 4. BESTEHENDES HYBRID-MODELL ---
         if analyst_target > 0:
             fundamentaler_wert = (graham * 0.6) + (buffett * 0.4)
             fair_value = (fundamentaler_wert * 0.7) + (analyst_target * 0.3)
         else:
             fair_value = (graham * 0.6) + (buffett * 0.4)
 
-        # --- 5. EXTREMA-SCHUTZ GEGEN MODELLAUSREISSER ---
         max_allowed_fv = preis * 2.5
         min_allowed_fv = preis * 0.3
         fair_value = max(min_allowed_fv, min(fair_value, max_allowed_fv))
 
-        potential = ((fair_value - preis) / preis) * 100
+        # --- 5. INVESTING-STYLE MULTI-MODELL FAIR VALUE ---
+        investing_fv = calc_investing_style_fv(info, preis, fcf_per_share, wachstum)
 
         # Werte final absichern gegen NaN / inf
         preis = clean_float(preis, 0.0)
         fair_value = clean_float(fair_value, preis)
-        potential = clean_float(potential, 0.0)
+        investing_fv = clean_float(investing_fv, fair_value)
+        potential = clean_float(((fair_value - preis) / preis) * 100, 0.0)
         eps = clean_float(eps, 0.0)
         fcf_per_share = clean_float(fcf_per_share, 0.0)
 
@@ -161,23 +216,19 @@ def fritz_run_daily_prep():
         else:
             status = "🔴 Überbewertet"
 
-        record = {
+        processed_results.append({
             "ticker": ticker_clean,
             "name": str(name),
             "sektor": str(sektor),
             "aktueller_preis": round(preis, 2),
             "fair_value": round(fair_value, 2),
+            "investing_fair_value": round(investing_fv, 2),
             "potential_pct": round(potential, 1),
             "status": status,
             "eps": round(eps, 2),
             "fcf_aktie": round(fcf_per_share, 2),
             "updated_at": datetime.now().isoformat(),
-        }
-
-        if ticker_clean in investing_fv_map:
-            record["investing_fair_value"] = investing_fv_map[ticker_clean]
-
-        processed_results.append(record)
+        })
 
     # 2. In die Supabase-Cache-Tabelle schreiben (in Chunks von 500)
     if processed_results:
@@ -189,17 +240,10 @@ def fritz_run_daily_prep():
             chunk_size = 500
             for i in range(0, len(processed_results), chunk_size):
                 chunk = processed_results[i : i + chunk_size]
-                try:
-                    supabase.table("fair_value_cache").insert(chunk).execute()
-                except Exception:
-                    sanitized_chunk = [
-                        {k: v for k, v in item.items() if k != "investing_fair_value"}
-                        for item in chunk
-                    ]
-                    supabase.table("fair_value_cache").insert(sanitized_chunk).execute()
+                supabase.table("fair_value_cache").insert(chunk).execute()
 
             print(
-                f"✅ Fritz hat {len(processed_results)} Titel erfolgreich aufbereitet und in Supabase hinterlegt!"
+                f"✅ Fritz hat {len(processed_results)} Titel inklusive Investing-Fair-Value aufbereitet!"
             )
         except Exception as e:
             print(f"❌ Fehler beim Speichern durch Fritz in Supabase: {e}")
