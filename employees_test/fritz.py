@@ -1,6 +1,5 @@
 from datetime import datetime
 import math
-import os
 import pandas as pd
 from db import get_db_client
 import yfinance as yf
@@ -20,10 +19,25 @@ def clean_float(val, default=0.0):
         return default
 
 
+def load_investing_fair_values() -> dict:
+    """Lädt gepflegte Investing Fair Values als Mapping {TICKER: float}."""
+    mapping = {}
+    try:
+        res = supabase.table("investing_fair_values").select("ticker, investing_fair_value").execute()
+        for row in (res.data or []):
+            t = str(row.get("ticker") or "").strip().upper()
+            val = clean_float(row.get("investing_fair_value"), default=float("nan"))
+            if t and not math.isnan(val) and val > 0:
+                mapping[t] = round(val, 2)
+    except Exception as e:
+        print(f"⚠️ Hinweis beim Laden von investing_fair_values: {e}")
+    return mapping
+
+
 def fritz_run_daily_prep():
     print("🤖 Fritz übernimmt die Schicht und bereitet die Daten auf...")
 
-    # 1. Watchlist aus Supabase laden
+    # 1. Watchlist & Investing Fair Values aus Supabase laden
     try:
         response = supabase.table("watchlist").select("*").execute()
     except Exception as e:
@@ -36,20 +50,22 @@ def fritz_run_daily_prep():
 
     df_watchlist = pd.DataFrame(response.data)
     df_watchlist.columns = [str(c).lower() for c in df_watchlist.columns]
-    print(f"📊 {len(df_watchlist)} Zeilen aus watchlist geladen.")
+    investing_fv_map = load_investing_fair_values()
+    print(f"📊 {len(df_watchlist)} Zeilen aus watchlist geladen ({len(investing_fv_map)} Investing-Werte).")
 
     processed_results = []
 
     for _, row in df_watchlist.iterrows():
         ticker = (
-            row.get("ticker") 
-            or row.get("symbol") 
+            row.get("ticker")
+            or row.get("symbol")
             or row.get("aktie")
         )
         if not ticker:
             continue
 
-        name = row.get("name") or row.get("company_name") or ticker
+        ticker_clean = str(ticker).strip().upper()
+        name = row.get("name") or row.get("company_name") or ticker_clean
         sektor = row.get("strategy_kategorie") or row.get("sector") or row.get("sektor") or "Standard"
 
         db_preis = clean_float(row.get("current_price") or row.get("aktueller_preis"), 0.0)
@@ -61,7 +77,7 @@ def fritz_run_daily_prep():
         raw_growth = 0.05  # Standard: 5%
 
         try:
-            stock = yf.Ticker(str(ticker).strip())
+            stock = yf.Ticker(ticker_clean)
             info = stock.info
 
             live_preis = clean_float(info.get("currentPrice") or info.get("regularMarketPrice"), 0.0)
@@ -97,7 +113,7 @@ def fritz_run_daily_prep():
             if info.get("earningsGrowth"):
                 raw_growth = clean_float(info.get("earningsGrowth"), 0.05)
 
-        except Exception as e:
+        except Exception:
             # yfinance HTTP Errors (wie bei ungültigen Tickern) leise abfangen
             pass
 
@@ -105,11 +121,9 @@ def fritz_run_daily_prep():
             continue
 
         # --- 1. WACHSTUM SAUBER DECKELN (CAP BEI MAX 12% p.a.) ---
-        # Verhindert, dass z.B. 900% YoY-Quartalssprünge die Formel sprengen
         wachstum = max(0.0, min(raw_growth * 100, 12.0))
 
         # --- 2. GRAHAM-FORMEL MIT KGV-CAP ---
-        # Multiplikator (8.5 + 2*g) bei KGV 30 deckeln
         graham_multiplier = min(8.5 + (2 * wachstum), 30.0)
         graham = eps * graham_multiplier if eps > 0 else preis
 
@@ -124,7 +138,6 @@ def fritz_run_daily_prep():
             fair_value = (graham * 0.6) + (buffett * 0.4)
 
         # --- 5. EXTREMA-SCHUTZ GEGEN MODELLAUSREISSER ---
-        # Fair Value darf maximal zwischen dem 0.3-fachen und 2.5-fachen des aktuellen Kurses liegen
         max_allowed_fv = preis * 2.5
         min_allowed_fv = preis * 0.3
         fair_value = max(min_allowed_fv, min(fair_value, max_allowed_fv))
@@ -148,8 +161,8 @@ def fritz_run_daily_prep():
         else:
             status = "🔴 Überbewertet"
 
-        processed_results.append({
-            "ticker": str(ticker).strip().upper(),
+        record = {
+            "ticker": ticker_clean,
             "name": str(name),
             "sektor": str(sektor),
             "aktueller_preis": round(preis, 2),
@@ -159,7 +172,12 @@ def fritz_run_daily_prep():
             "eps": round(eps, 2),
             "fcf_aktie": round(fcf_per_share, 2),
             "updated_at": datetime.now().isoformat(),
-        })
+        }
+
+        if ticker_clean in investing_fv_map:
+            record["investing_fair_value"] = investing_fv_map[ticker_clean]
+
+        processed_results.append(record)
 
     # 2. In die Supabase-Cache-Tabelle schreiben (in Chunks von 500)
     if processed_results:
@@ -167,11 +185,18 @@ def fritz_run_daily_prep():
             supabase.table("fair_value_cache").delete().neq(
                 "ticker", "DUMMY"
             ).execute()
-            
+
             chunk_size = 500
             for i in range(0, len(processed_results), chunk_size):
-                chunk = processed_results[i:i + chunk_size]
-                supabase.table("fair_value_cache").insert(chunk).execute()
+                chunk = processed_results[i : i + chunk_size]
+                try:
+                    supabase.table("fair_value_cache").insert(chunk).execute()
+                except Exception:
+                    sanitized_chunk = [
+                        {k: v for k, v in item.items() if k != "investing_fair_value"}
+                        for item in chunk
+                    ]
+                    supabase.table("fair_value_cache").insert(sanitized_chunk).execute()
 
             print(
                 f"✅ Fritz hat {len(processed_results)} Titel erfolgreich aufbereitet und in Supabase hinterlegt!"
