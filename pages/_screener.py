@@ -1,5 +1,6 @@
 import json
 import altair as alt
+import numpy as np
 import pandas as pd
 import streamlit as st
 from supabase import create_client
@@ -114,6 +115,48 @@ def infer_country(ticker: str, gettex_ticker: str = "", row_country=None) -> str
     if t and ("." not in t or t.endswith(".B") or t.endswith(".A")):
         return "USA"
     return "Unbekannt"
+
+
+def load_invest_watchlist_tickers() -> list:
+    """Lädt Ticker aus invest_watchlist in Supabase mit Session-Fallback."""
+    if "local_invest_watchlist" not in st.session_state:
+        st.session_state.local_invest_watchlist = []
+    try:
+        res = supabase.table("invest_watchlist").select("ticker").execute()
+        db_tickers = [
+            str(r["ticker"]).strip().upper()
+            for r in (res.data or [])
+            if r.get("ticker")
+        ]
+        st.session_state.local_invest_watchlist = db_tickers
+        return db_tickers
+    except Exception:
+        return list(st.session_state.local_invest_watchlist)
+
+
+def add_invest_watchlist_ticker(ticker: str):
+    t = str(ticker).strip().upper()
+    if not t:
+        return
+    if t not in st.session_state.get("local_invest_watchlist", []):
+        st.session_state.setdefault("local_invest_watchlist", []).append(t)
+    try:
+        supabase.table("invest_watchlist").upsert(
+            {"ticker": t}, on_conflict="ticker"
+        ).execute()
+    except Exception:
+        pass
+
+
+def remove_invest_watchlist_ticker(ticker: str):
+    t = str(ticker).strip().upper()
+    st.session_state["local_invest_watchlist"] = [
+        x for x in st.session_state.get("local_invest_watchlist", []) if x != t
+    ]
+    try:
+        supabase.table("invest_watchlist").delete().eq("ticker", t).execute()
+    except Exception:
+        pass
 
 
 # --- DATEN LADEN & VORBEREITEN (Basis für Diagramm & Tabellen) ---
@@ -234,7 +277,6 @@ try:
             )
 
             if not sector_base.empty and not df_filtered.empty:
-                # Durchschnittliche Performance seit Candle Time pro Sektor (ohne NaNs!)
                 valid_perf = df_filtered.dropna(subset=["Performance (%)", "sector"])
                 valid_perf = valid_perf[valid_perf["sector"] != ""]
 
@@ -245,7 +287,6 @@ try:
                     .rename(columns={"Performance (%)": "avg_perf_since_signal"})
                 )
 
-                # Striktes Inner Merge: Sektoren ohne valide Performance fliegen raus
                 df_valid = pd.merge(sector_base, perf_agg, on="sector", how="inner")
 
                 valid_sectors = set(df_valid["sector"])
@@ -262,16 +303,14 @@ try:
                     perf = row["avg_perf_since_signal"]
                     quota = row.get("signal_quota_percent", 0)
 
-                    # Erschöpfungs-Malus basierend auf Lauf seit Candle Time
                     if perf > 15.0:
-                        exhaustion_penalty = 0.2  # Schon extrem gelaufen (>15%)
+                        exhaustion_penalty = 0.2
                     elif perf > 8.0:
-                        exhaustion_penalty = 0.5  # Gut angelaufen (8-15%)
+                        exhaustion_penalty = 0.5
                     else:
-                        exhaustion_penalty = 1.0  # Frisch (<8%)
+                        exhaustion_penalty = 1.0
 
                     score = quota * exhaustion_penalty
-                    # Leichter Bonus, wenn Signale noch leicht im Minus / am Einstieg liegen
                     if -10.0 <= perf < 0:
                         score += abs(perf) * 1.2
                     return score
@@ -321,7 +360,6 @@ try:
                 st.info("Keine Daten für diesen Filter vorhanden.")
 
         else:
-            # Alte Logik: Reine Signal-Quote
             st.markdown(
                 f"### 🏆 Irma: Top 10 Sektoren nach Signal-Quote ({signal_choice})"
             )
@@ -371,6 +409,7 @@ try:
             tab_unter_ema20,
             tab_gesamt,
             tab_dip,
+            tab_invest_wl,
         ) = st.tabs([
             "⭐ Favoriten",
             "🟣 EMA20+ELITE",
@@ -379,6 +418,7 @@ try:
             "🔴 unter EMA20",
             "📁 Gesamtliste",
             "📉 Dip-Scanner",
+            "💎 Invest Watchlist",
         ])
 
         def show_table(df_subset, category_type="default", is_total_view=False):
@@ -490,9 +530,8 @@ try:
 
             changed_rows = edited[edited["Action"] == True]
             if not changed_rows.empty:
-                for _, row in changed_rows.iterrows():
-                    orig_row_idx = edited[edited["Action"] == True].index[0]
-                    t_symbol = d.loc[orig_row_idx, "ticker"]
+                for idx in changed_rows.index:
+                    t_symbol = d.loc[idx, "ticker"]
 
                     if category_type == "favorites":
                         supabase.table("favorites").delete().eq(
@@ -578,7 +617,9 @@ try:
 
                 if dip_data:
                     df_dip = pd.DataFrame(dip_data)
-                    df_dip["Chart"] = df_dip.get("gettex_ticker", pd.Series(dtype=str)).apply(
+                    df_dip["Chart"] = df_dip.get(
+                        "gettex_ticker", pd.Series(dtype=str)
+                    ).apply(
                         lambda x: (
                             f"https://www.tradingview.com/chart/?symbol={x}" if x else ""
                         )
@@ -640,6 +681,261 @@ try:
                     )
             except Exception as e:
                 st.error(f"Fehler beim Laden der Dip-Daten: {e}")
+
+        # --- TAB: INVEST WATCHLIST ---
+        with tab_invest_wl:
+            st.subheader("💎 Invest Watchlist – Fair Values & Einstiegs-Check")
+            st.markdown(
+                "Wähle gezielt Aktien aus deiner Watchlist aus, um Fair Values, Potenzial und"
+                " Bewertung für deinen Einstieg zu vergleichen."
+            )
+
+            try:
+                wl_full_res = supabase.table("watchlist").select("*").execute()
+                fv_full_res = supabase.table("fair_value_cache").select("*").execute()
+
+                df_wl_all = (
+                    pd.DataFrame(wl_full_res.data)
+                    if wl_full_res.data
+                    else pd.DataFrame()
+                )
+                df_fv_all = (
+                    pd.DataFrame(fv_full_res.data)
+                    if fv_full_res.data
+                    else pd.DataFrame()
+                )
+
+                if not df_wl_all.empty:
+                    df_wl_all.columns = [str(c).lower() for c in df_wl_all.columns]
+                    df_wl_all["ticker"] = (
+                        df_wl_all["ticker"].astype(str).str.strip().str.upper()
+                    )
+                    if "company_name" not in df_wl_all.columns:
+                        df_wl_all["company_name"] = df_wl_all.get(
+                            "name", df_wl_all["ticker"]
+                        )
+                    else:
+                        df_wl_all["company_name"] = df_wl_all["company_name"].fillna(
+                            df_wl_all.get("name", df_wl_all["ticker"])
+                        )
+
+                    option_map = {}
+                    for _, wrow in df_wl_all.sort_values("company_name").iterrows():
+                        t_sym = wrow["ticker"]
+                        c_name = wrow.get("company_name") or t_sym
+                        option_map[f"{c_name} ({t_sym})"] = t_sym
+
+                    with st.form("add_invest_wl_form"):
+                        col_add1, col_add2 = st.columns([3, 1])
+                        with col_add1:
+                            picked_label = st.selectbox(
+                                "Aktie aus Watchlist hinzufügen:",
+                                options=list(option_map.keys()),
+                            )
+                        with col_add2:
+                            st.markdown("<br>", unsafe_allow_html=True)
+                            submitted_add = st.form_submit_button(
+                                "➕ Hinzufügen", use_container_width=True
+                            )
+
+                        if submitted_add and picked_label:
+                            add_invest_watchlist_ticker(option_map[picked_label])
+                            st.success(f"{picked_label} zur Invest Watchlist hinzugefügt.")
+                            st.rerun()
+
+                selected_invest_tickers = load_invest_watchlist_tickers()
+
+                if not selected_invest_tickers:
+                    st.info(
+                        "Deine Invest Watchlist ist noch leer. Füge oben Aktien aus der"
+                        " Watchlist hinzu."
+                    )
+                else:
+                    df_inv_view = df_wl_all[
+                        df_wl_all["ticker"].isin(selected_invest_tickers)
+                    ].copy()
+
+                    if not df_fv_all.empty:
+                        df_fv_all.columns = [str(c).lower() for c in df_fv_all.columns]
+                        df_fv_all["ticker"] = (
+                            df_fv_all["ticker"].astype(str).str.strip().str.upper()
+                        )
+                        df_inv_view = pd.merge(
+                            df_inv_view,
+                            df_fv_all,
+                            on="ticker",
+                            how="left",
+                            suffixes=("_wl", "_fv"),
+                        )
+
+                    if "company_name_wl" in df_inv_view.columns:
+                        df_inv_view["unternehmen"] = df_inv_view["company_name_wl"]
+                    elif "company_name" in df_inv_view.columns:
+                        df_inv_view["unternehmen"] = df_inv_view["company_name"]
+                    else:
+                        df_inv_view["unternehmen"] = df_inv_view["ticker"]
+
+                    sec_col_inv = next(
+                        (
+                            c
+                            for c in ["sector_wl", "sector", "sektor_fv", "sektor"]
+                            if c in df_inv_view.columns
+                        ),
+                        None,
+                    )
+                    df_inv_view["sektor"] = (
+                        df_inv_view[sec_col_inv].fillna("Standard")
+                        if sec_col_inv
+                        else "Standard"
+                    )
+
+                    price_col_inv = next(
+                        (
+                            c
+                            for c in ["aktueller_preis", "current_price"]
+                            if c in df_inv_view.columns
+                        ),
+                        None,
+                    )
+                    df_inv_view["kurs_eur"] = (
+                        pd.to_numeric(df_inv_view[price_col_inv], errors="coerce")
+                        if price_col_inv
+                        else np.nan
+                    )
+
+                    fv_col_inv = pd.to_numeric(
+                        df_inv_view.get("fair_value"), errors="coerce"
+                    )
+                    inv_fv_col = pd.to_numeric(
+                        df_inv_view.get("investing_fair_value"), errors="coerce"
+                    )
+                    df_inv_view["fair_value_eur"] = fv_col_inv
+                    df_inv_view["investing_fv_eur"] = inv_fv_col
+
+                    kombi_fv_series = np.where(
+                        fv_col_inv.notna() & inv_fv_col.notna(),
+                        (2.0 * fv_col_inv + 1.0 * inv_fv_col) / 3.0,
+                        fv_col_inv,
+                    )
+                    df_inv_view["kombi_fv_eur"] = kombi_fv_series
+
+                    df_inv_view["potenzial_pct"] = np.where(
+                        df_inv_view["kurs_eur"].notna()
+                        & (df_inv_view["kurs_eur"] > 0)
+                        & df_inv_view["fair_value_eur"].notna(),
+                        (
+                            (df_inv_view["fair_value_eur"] - df_inv_view["kurs_eur"])
+                            / df_inv_view["kurs_eur"]
+                        )
+                        * 100.0,
+                        np.nan,
+                    )
+                    df_inv_view["kombi_potenzial_pct"] = np.where(
+                        df_inv_view["kurs_eur"].notna()
+                        & (df_inv_view["kurs_eur"] > 0)
+                        & df_inv_view["kombi_fv_eur"].notna(),
+                        (
+                            (df_inv_view["kombi_fv_eur"] - df_inv_view["kurs_eur"])
+                            / df_inv_view["kurs_eur"]
+                        )
+                        * 100.0,
+                        np.nan,
+                    )
+
+                    if "status" not in df_inv_view.columns:
+                        df_inv_view["status"] = "—"
+
+                    gettex_col_inv = next(
+                        (
+                            c
+                            for c in ["gettex_ticker_wl", "gettex_ticker"]
+                            if c in df_inv_view.columns
+                        ),
+                        None,
+                    )
+                    df_inv_view["chart_url"] = df_inv_view.apply(
+                        lambda r: (
+                            f"https://www.tradingview.com/chart/?symbol={r[gettex_col_inv]}"
+                            if gettex_col_inv
+                            and r.get(gettex_col_inv)
+                            and pd.notna(r.get(gettex_col_inv))
+                            else ""
+                        ),
+                        axis=1,
+                    )
+
+                    df_inv_view["Entfernen"] = False
+
+                    inv_display_cols = [
+                        "Entfernen",
+                        "unternehmen",
+                        "ticker",
+                        "sektor",
+                        "kurs_eur",
+                        "fair_value_eur",
+                        "investing_fv_eur",
+                        "kombi_fv_eur",
+                        "potenzial_pct",
+                        "kombi_potenzial_pct",
+                        "status",
+                        "chart_url",
+                    ]
+                    existing_inv_cols = [
+                        c for c in inv_display_cols if c in df_inv_view.columns
+                    ]
+
+                    edited_inv = st.data_editor(
+                        df_inv_view[existing_inv_cols],
+                        hide_index=True,
+                        use_container_width=True,
+                        column_config={
+                            "Entfernen": st.column_config.CheckboxColumn(
+                                "Entfernen", default=False
+                            ),
+                            "unternehmen": st.column_config.TextColumn(
+                                "Unternehmen", disabled=True
+                            ),
+                            "ticker": st.column_config.TextColumn(
+                                "Ticker", disabled=True
+                            ),
+                            "sektor": st.column_config.TextColumn(
+                                "Sektor", disabled=True
+                            ),
+                            "kurs_eur": st.column_config.NumberColumn(
+                                "Kurs", format="€ %.2f", disabled=True
+                            ),
+                            "fair_value_eur": st.column_config.NumberColumn(
+                                "Fair Value", format="€ %.2f", disabled=True
+                            ),
+                            "investing_fv_eur": st.column_config.NumberColumn(
+                                "Investing FV", format="€ %.2f", disabled=True
+                            ),
+                            "kombi_fv_eur": st.column_config.NumberColumn(
+                                "Kombi FV (2:1)", format="€ %.2f", disabled=True
+                            ),
+                            "potenzial_pct": st.column_config.NumberColumn(
+                                "Potenzial", format="%.1f %%", disabled=True
+                            ),
+                            "kombi_potenzial_pct": st.column_config.NumberColumn(
+                                "Kombi-Potenzial", format="%.1f %%", disabled=True
+                            ),
+                            "status": st.column_config.TextColumn(
+                                "Bewertung", disabled=True
+                            ),
+                            "chart_url": st.column_config.LinkColumn(
+                                "Chart", display_text="📈 Öffnen"
+                            ),
+                        },
+                    )
+
+                    to_remove = edited_inv[edited_inv["Entfernen"] == True]
+                    if not to_remove.empty:
+                        for idx in to_remove.index:
+                            remove_invest_watchlist_ticker(df_inv_view.loc[idx, "ticker"])
+                        st.rerun()
+
+            except Exception as e:
+                st.error(f"Fehler beim Laden der Invest Watchlist: {e}")
 
     else:
         st.info("Keine Daten in der Supabase-Datenbank vorhanden.")
