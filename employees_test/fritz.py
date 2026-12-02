@@ -22,6 +22,17 @@ def clean_float(val, default=0.0):
         return default
 
 
+def is_bank_or_financial(sector_raw: str, info: dict) -> bool:
+    s = str(sector_raw or "").lower()
+    ind = str((info or {}).get("industry") or "").lower()
+    sec = str((info or {}).get("sector") or "").lower()
+    combined = f"{s} {sec} {ind}"
+    return any(
+        k in combined
+        for k in ["bank", "financial", "insurance", "credit", "capital markets", "asset management"]
+    )
+
+
 def get_fx_rate(from_curr: str, to_curr: str) -> float:
     """Holt den Wechselkurs von Bilanzwährung (from_curr) in Handelswährung (to_curr)."""
     f_c = str(from_curr or "").strip().upper()
@@ -29,10 +40,6 @@ def get_fx_rate(from_curr: str, to_curr: str) -> float:
     if not f_c or not t_c or f_c == t_c:
         return 1.0
 
-    # Britische Pence (GBp / GBX) abfangen
-    scale = 1.0
-    if f_c in ("GBP_PENCE", "GBP"):
-        pass
     if t_c == "GBP" and from_curr == "GBp":
         return 0.01
     if f_c == "GBP" and to_curr == "GBp":
@@ -48,8 +55,8 @@ def get_fx_rate(from_curr: str, to_curr: str) -> float:
         if not hist.empty:
             rate = clean_float(hist["Close"].iloc[-1], 1.0)
             if rate > 0:
-                _FX_CACHE[pair] = rate * scale
-                return _FX_CACHE[pair]
+                _FX_CACHE[pair] = rate
+                return rate
     except Exception:
         pass
 
@@ -57,15 +64,13 @@ def get_fx_rate(from_curr: str, to_curr: str) -> float:
     return 1.0
 
 
-def get_sector_factor(sector_raw: str) -> float:
-    """
-    Sektor-Dämpfungsfaktor für zyklische / kapitalintensive Branchen (Auto, Stahl, Banken, Versorger),
-    damit Multiplikatoren dort nicht unrealistisch überziehen.
-    """
+def get_sector_factor(sector_raw: str, info: dict = None) -> float:
+    if is_bank_or_financial(sector_raw, info or {}):
+        return 0.60
     s = str(sector_raw or "").lower()
     if any(k in s for k in ["auto", "cyclical", "steel", "material", "industrial", "energy"]):
         return 0.65
-    if any(k in s for k in ["bank", "financ", "insurance", "utilit", "real estate", "telecom", "communication"]):
+    if any(k in s for k in ["utilit", "real estate", "telecom", "communication"]):
         return 0.75
     if any(k in s for k in ["tech", "semi", "software", "health", "biotech"]):
         return 1.05
@@ -79,19 +84,33 @@ def calc_investing_style_fv(
     wachstum_pct: float,
     fx_rate: float,
     sector_factor: float,
+    bank_mode: bool = False,
 ) -> float:
-    """
-    Realitätsnahe Nachbildung des Investing.com Multi-Modell-Konsens:
-    - Konservatives 5J-DCF (WACC 10%, Terminal g 2.5%)
-    - Branchen-kalibriertes Trailing & Forward KGV
-    - EV/EBITDA-Modell
-    - Preis-Buchwert-Anker
-    Alle Bilanzdaten werden vorab via fx_rate in die Handelswährung des Kurses umgerechnet.
-    """
     models = []
     g = max(0.02, min(wachstum_pct / 100.0, 0.15))
 
-    # 1. DCF-Modell (5-Jahres-Projektion + Terminal Value, WACC = 10.0%, Terminal g = 2.5%)
+    t_eps = clean_float(info.get("trailingEps"), 0.0) * fx_rate
+    f_eps = clean_float(info.get("forwardEps"), 0.0) * fx_rate
+    book_val = clean_float(info.get("bookValue"), 0.0) * fx_rate
+
+    if bank_mode:
+        # Banken: KGV-Anker (~9.5-11x) + Buchwert-Anker (~1.0-1.15x) + Analystenziel, kein FCF/EV-EBITDA
+        bank_pe = max(8.0, min(9.5 + wachstum_pct * 0.15, 11.5))
+        if t_eps > 0:
+            models.append(t_eps * bank_pe)
+        if f_eps > 0:
+            models.append(f_eps * bank_pe)
+            models.append(f_eps * bank_pe)
+        if book_val > 0:
+            models.append(book_val * 1.05)
+
+        valid_models = [m for m in models if (preis * 0.5) <= m <= (preis * 1.45)]
+        if not valid_models:
+            return preis
+        inv_fv = (statistics.median(valid_models) * 0.6) + (statistics.mean(valid_models) * 0.4)
+        return max(preis * 0.6, min(inv_fv, preis * 1.35))
+
+    # 1. DCF-Modell (5-Jahres-Projektion + Terminal Value)
     if fcf_per_share > 0:
         r = 0.10
         tg = 0.025
@@ -105,21 +124,16 @@ def calc_investing_style_fv(
         dcf_val = (pv_fcf + pv_terminal) * (0.85 + 0.15 * sector_factor)
         models.append(dcf_val)
 
-    # 2. Trailing & Forward KGV (kalibriert nach Sektor & Wachstum)
+    # 2. Trailing & Forward KGV
     base_pe = (13.5 + (wachstum_pct * 0.55)) * sector_factor
     fair_pe = max(7.5, min(base_pe, 24.0))
-
-    t_eps = clean_float(info.get("trailingEps"), 0.0) * fx_rate
-    f_eps = clean_float(info.get("forwardEps"), 0.0) * fx_rate
-
     if t_eps > 0:
         models.append(t_eps * fair_pe)
     if f_eps > 0:
-        # Forward EPS bei Wachstums-/Zyklik-Erholung leicht stärker gewichten
         models.append(f_eps * fair_pe)
         models.append(f_eps * fair_pe)
 
-    # 3. EV/EBITDA-Modell (branchenangepasster Multiplikator)
+    # 3. EV/EBITDA-Modell
     ebitda = clean_float(info.get("ebitda"), 0.0) * fx_rate
     shares = clean_float(info.get("sharesOutstanding"), 0.0)
     total_cash = clean_float(info.get("totalCash"), 0.0) * fx_rate
@@ -131,22 +145,18 @@ def calc_investing_style_fv(
         if equity_val > 0:
             models.append(equity_val / shares)
 
-    # 4. Kurs-Buchwert-Anker (wichtig für Auto, Industrie, Banken & China/Japan-Substanzwerte)
-    book_val = clean_float(info.get("bookValue"), 0.0) * fx_rate
+    # 4. Kurs-Buchwert-Anker
     if book_val > 0:
         fair_pb = max(0.85, min(1.8 * sector_factor, 2.5))
         models.append(book_val * fair_pb)
 
-    # Ausreißer-Filter
     valid_models = [m for m in models if (preis * 0.45) <= m <= (preis * 2.2)]
-
     if not valid_models:
         return preis
 
     med = statistics.median(valid_models)
     avg = statistics.mean(valid_models)
     inv_fv = (med * 0.6) + (avg * 0.4)
-
     return max(preis * 0.5, min(inv_fv, preis * 1.9))
 
 
@@ -170,11 +180,7 @@ def fritz_run_daily_prep():
     processed_results = []
 
     for _, row in df_watchlist.iterrows():
-        ticker = (
-            row.get("ticker")
-            or row.get("symbol")
-            or row.get("aktie")
-        )
+        ticker = row.get("ticker") or row.get("symbol") or row.get("aktie")
         if not ticker:
             continue
 
@@ -187,9 +193,7 @@ def fritz_run_daily_prep():
             or "Standard"
         )
 
-        db_preis = clean_float(
-            row.get("current_price") or row.get("aktueller_preis"), 0.0
-        )
+        db_preis = clean_float(row.get("current_price") or row.get("aktueller_preis"), 0.0)
         eps = clean_float(row.get("eps"), 0.0)
         fcf_per_share = clean_float(row.get("fcf_je_aktie"), 0.0)
 
@@ -208,7 +212,6 @@ def fritz_run_daily_prep():
             fin_curr = str(info.get("financialCurrency") or trade_curr).strip().upper()
             fx_rate = get_fx_rate(fin_curr, trade_curr)
 
-            # Aktuellsten Kurs über fast_info / history / info ziehen
             live_preis = clean_float(
                 info.get("currentPrice") or info.get("regularMarketPrice"), 0.0
             )
@@ -225,35 +228,34 @@ def fritz_run_daily_prep():
             if live_eps != 0:
                 eps = live_eps * fx_rate
 
-            # Analystenziel liegt bei yfinance bereits in Handelswährung vor
             analyst_target = clean_float(info.get("targetMeanPrice"), 0.0)
-
-            # Free Cash Flow je Aktie in Bilanzwährung ermitteln und mit fx_rate umrechnen
-            try:
-                cf_stmt = stock.cashflow
-                if cf_stmt is not None and not cf_stmt.empty:
-                    op_cf = clean_float(
-                        cf_stmt.loc["Operating Cash Flow"].iloc[0], 0.0
-                    )
-                    capex = abs(
-                        clean_float(cf_stmt.loc["Capital Expenditure"].iloc[0], 0.0)
-                        if "Capital Expenditure" in cf_stmt.index
-                        else 0.0
-                    )
-                    shares = clean_float(info.get("sharesOutstanding"), 1.0)
-                    if shares > 0:
-                        fcf_per_share = ((op_cf - capex) / shares) * fx_rate
-            except Exception:
-                fc_flow = clean_float(info.get("freeCashflow"), 0.0)
-                shares_out = clean_float(info.get("sharesOutstanding"), 0.0)
-                if fc_flow != 0 and shares_out > 0:
-                    fcf_per_share = (fc_flow / shares_out) * fx_rate
-
-            if info.get("earningsGrowth"):
-                raw_growth = clean_float(info.get("earningsGrowth"), 0.05)
 
             if info.get("sector"):
                 sektor = str(info.get("sector"))
+
+            if not is_bank_or_financial(sektor, info):
+                try:
+                    cf_stmt = stock.cashflow
+                    if cf_stmt is not None and not cf_stmt.empty:
+                        op_cf = clean_float(cf_stmt.loc["Operating Cash Flow"].iloc[0], 0.0)
+                        capex = abs(
+                            clean_float(cf_stmt.loc["Capital Expenditure"].iloc[0], 0.0)
+                            if "Capital Expenditure" in cf_stmt.index
+                            else 0.0
+                        )
+                        shares = clean_float(info.get("sharesOutstanding"), 1.0)
+                        if shares > 0:
+                            fcf_per_share = ((op_cf - capex) / shares) * fx_rate
+                except Exception:
+                    fc_flow = clean_float(info.get("freeCashflow"), 0.0)
+                    shares_out = clean_float(info.get("sharesOutstanding"), 0.0)
+                    if fc_flow != 0 and shares_out > 0:
+                        fcf_per_share = (fc_flow / shares_out) * fx_rate
+            else:
+                fcf_per_share = 0.0
+
+            if info.get("earningsGrowth"):
+                raw_growth = clean_float(info.get("earningsGrowth"), 0.05)
 
         except Exception:
             pass
@@ -261,31 +263,35 @@ def fritz_run_daily_prep():
         if preis <= 0:
             continue
 
-        sec_factor = get_sector_factor(sektor)
-
-        # --- 1. WACHSTUM SAUBER DECKELN ---
+        bank_mode = is_bank_or_financial(sektor, info)
+        sec_factor = get_sector_factor(sektor, info)
         wachstum = max(0.0, min(raw_growth * 100, 12.0))
 
-        # --- 2. GRAHAM-FORMEL MIT SEKTOR-DÄMPFUNG ---
-        graham_multiplier = min(8.5 + (2 * wachstum), 25.0) * sec_factor
-        graham = eps * graham_multiplier if eps > 0 else preis
-
-        # --- 3. BUFFETT OWNER EARNINGS (FCF-Ansatz mit Sektor-Anpassung) ---
-        buffett = ((fcf_per_share / 0.10) * sec_factor) if fcf_per_share > 0 else graham
-
-        # --- 4. BESTEHENDES HYBRID-MODELL ---
-        if analyst_target > 0:
-            fundamentaler_wert = (graham * 0.55) + (buffett * 0.45)
-            fair_value = (fundamentaler_wert * 0.65) + (analyst_target * 0.35)
+        if bank_mode:
+            graham_pe = max(8.0, min(10.0 + wachstum * 0.2, 12.0))
+            graham = eps * graham_pe if eps > 0 else preis
+            book_val = clean_float(info.get("bookValue"), 0.0) * fx_rate
+            buffett = (book_val * 1.1) if book_val > 0 else graham
+            if analyst_target > 0:
+                fair_value = ((graham * 0.5 + buffett * 0.5) * 0.65) + (analyst_target * 0.35)
+            else:
+                fair_value = (graham * 0.5 + buffett * 0.5)
+            fair_value = max(preis * 0.6, min(fair_value, preis * 1.35))
         else:
-            fair_value = (graham * 0.55) + (buffett * 0.45)
+            graham_multiplier = min(8.5 + (2 * wachstum), 25.0) * sec_factor
+            graham = eps * graham_multiplier if eps > 0 else preis
+            buffett = ((fcf_per_share / 0.10) * sec_factor) if fcf_per_share > 0 else graham
 
-        # Strengerer Ausreißerschutz (0.5x bis 1.85x)
-        fair_value = max(preis * 0.5, min(fair_value, preis * 1.85))
+            if analyst_target > 0:
+                fundamentaler_wert = (graham * 0.55) + (buffett * 0.45)
+                fair_value = (fundamentaler_wert * 0.65) + (analyst_target * 0.35)
+            else:
+                fair_value = (graham * 0.55) + (buffett * 0.45)
 
-        # --- 5. INVESTING-STYLE MULTI-MODELL FAIR VALUE ---
+            fair_value = max(preis * 0.5, min(fair_value, preis * 1.85))
+
         investing_fv = calc_investing_style_fv(
-            info, preis, fcf_per_share, wachstum, fx_rate, sec_factor
+            info, preis, fcf_per_share, wachstum, fx_rate, sec_factor, bank_mode=bank_mode
         )
 
         preis = clean_float(preis, 0.0)
@@ -322,15 +328,12 @@ def fritz_run_daily_prep():
     print("Anzahl Ergebnisse:", len(processed_results))
     if processed_results:
         for sample in processed_results:
-            if sample["ticker"] in ("BMW.DE", "MU", "9988.HK", "5471.T", "DTE.DE"):
+            if sample["ticker"] in ("BNP.PA", "BMW.DE", "MU", "9988.HK", "5471.T", "DTE.DE"):
                 print("Check:", sample)
 
-    # 2. In die Supabase-Cache-Tabelle schreiben (in Chunks von 500)
     if processed_results:
         try:
-            supabase.table("fair_value_cache").delete().neq(
-                "ticker", "DUMMY"
-            ).execute()
+            supabase.table("fair_value_cache").delete().neq("ticker", "DUMMY").execute()
 
             chunk_size = 500
             for i in range(0, len(processed_results), chunk_size):
@@ -338,7 +341,6 @@ def fritz_run_daily_prep():
                 try:
                     supabase.table("fair_value_cache").insert(chunk).execute()
                 except Exception:
-                    # Fallback falls Spalte 'waehrung' in fair_value_cache noch nicht angelegt ist
                     sanitized = [
                         {k: v for k, v in item.items() if k != "waehrung"}
                         for item in chunk
