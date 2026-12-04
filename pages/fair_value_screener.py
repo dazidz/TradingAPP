@@ -13,7 +13,6 @@ if not st.session_state.get("password_correct", False):
     st.warning("Bitte melde dich zuerst auf der Hauptseite an.")
     st.stop()
 
-# Supabase Verbindung
 try:
     URL = st.secrets["SUPABASE_URL"]
     KEY = st.secrets["SUPABASE_KEY"]
@@ -24,14 +23,13 @@ except Exception as e:
 
 st.title("📐 Autonomer Fair Value Screener")
 st.markdown(
-    "Tagesaktuelle Bewertung des inneren Wertes (Graham/Buffett vs. Investing Multi-Modell, 2:1 gewichtet)."
+    "Tagesaktuelle Bewertung des inneren Wertes (Buffett vs. Investing Multi-Modell, 2:1 gewichtet)."
 )
 
 st.divider()
 
 
 def infer_country(ticker: str, gettex_ticker: str = "", row_country=None) -> str:
-    """Ermittelt das Land aus DB/Watchlist oder leitet es pragmatisch vom Ticker ab."""
     if row_country and pd.notna(row_country) and str(row_country).strip():
         return str(row_country).strip()
 
@@ -63,7 +61,6 @@ def infer_country(ticker: str, gettex_ticker: str = "", row_country=None) -> str
     return "Unbekannt"
 
 
-# Daten laden und via Pandas-Merge zusammenführen
 try:
     with st.spinner("Lade aufbereitete Daten..."):
         res_watchlist = supabase.table("watchlist").select("*").execute()
@@ -80,13 +77,13 @@ try:
             st.warning("⚠️ Die Watchlist ist leer.")
             st.stop()
 
-        df_watchlist = df_watchlist.rename(columns=lambda x: str(x).lower())
+        df_watchlist = df_watchlist.rename(columns=lambda x: str(x).strip().lower())
         df_watchlist["ticker"] = (
             df_watchlist["ticker"].astype(str).str.strip().str.upper()
         )
 
         if not df_cache.empty:
-            df_cache = df_cache.rename(columns=lambda x: str(x).lower())
+            df_cache = df_cache.rename(columns=lambda x: str(x).strip().lower())
             df_cache["ticker"] = (
                 df_cache["ticker"].astype(str).str.strip().str.upper()
             )
@@ -108,7 +105,6 @@ except Exception as e:
     st.error(f"Fehler beim Laden der Daten: {e}")
     df = pd.DataFrame()
 
-# UI rendern & Spalten aufbereiten
 if not df.empty:
     if "company_name" in df.columns:
         df["unternehmen"] = df["company_name"].fillna(df.get("name", df["ticker"]))
@@ -154,14 +150,57 @@ if not df.empty:
         axis=1,
     )
 
-    fv_num = pd.to_numeric(df.get("fair_value"), errors="coerce")
-    inv_num = pd.to_numeric(df.get("investing_fair_value"), errors="coerce")
-    price_num = pd.to_numeric(df.get("aktueller_preis"), errors="coerce")
+    fv_col = next(
+        (
+            c
+            for c in ["fair_value_cache", "fair_value", "fair_value_watchlist"]
+            if c in df.columns
+        ),
+        None,
+    )
+    inv_col = next(
+        (
+            c
+            for c in [
+                "investing_fair_value_cache",
+                "investing_fair_value",
+                "investing_fair_value_watchlist",
+                "iv_fv",
+                "iv_fv_cache",
+            ]
+            if c in df.columns
+        ),
+        None,
+    )
+    price_col = next(
+        (
+            c
+            for c in ["aktueller_preis_cache", "aktueller_preis", "current_price"]
+            if c in df.columns
+        ),
+        None,
+    )
+
+    fv_num = (
+        pd.to_numeric(df[fv_col], errors="coerce")
+        if fv_col
+        else pd.Series(np.nan, index=df.index)
+    )
+    inv_num = (
+        pd.to_numeric(df[inv_col], errors="coerce")
+        if inv_col
+        else pd.Series(np.nan, index=df.index)
+    )
+    price_num = (
+        pd.to_numeric(df[price_col], errors="coerce")
+        if price_col
+        else pd.Series(np.nan, index=df.index)
+    )
 
     df["aktueller_preis"] = price_num
     df["fair_value"] = fv_num
+    df["investing_fair_value"] = inv_num
 
-    # 2 Teile eigenes Modell + 1 Teil Investing-Modell / 3 -> daraus Kombi-Potenzial
     kombi_fv = np.where(
         fv_num.notna() & inv_num.notna(),
         (2.0 * fv_num + 1.0 * inv_num) / 3.0,
@@ -191,11 +230,11 @@ if not df.empty:
                 options=statuses,
                 default=statuses,
             )
-            df_filtered = df[df[status_col].isin(selected_status)]
+            df_filtered = df[df[status_col].isin(selected_status)].copy()
         else:
-            df_filtered = df
+            df_filtered = df.copy()
     else:
-        df_filtered = df
+        df_filtered = df.copy()
 
     target_cols = [
         "unternehmen",
@@ -203,6 +242,7 @@ if not df.empty:
         "land",
         "aktueller_preis",
         "fair_value",
+        "investing_fair_value",
         "potential_pct",
         "kombi_potential_pct",
         "status",
@@ -215,7 +255,12 @@ if not df.empty:
         if col not in df_filtered.columns:
             df_filtered[col] = np.nan
 
-    df_display = df_filtered[target_cols]
+    df_display = df_filtered[target_cols].copy()
+
+    st.caption(
+        f"Gefundene Investing-Spalte: `{inv_col}` | Gefüllte Werte: "
+        f"{int(df_display['investing_fair_value'].notna().sum())} von {len(df_display)}"
+    )
 
     st.markdown("### 📊 Bewertungsübersicht")
 
@@ -228,10 +273,13 @@ if not df.empty:
             "sektor": st.column_config.TextColumn("Sektor"),
             "land": st.column_config.TextColumn("Land"),
             "aktueller_preis": st.column_config.NumberColumn(
-                "Aktueller Kurs", format="€ %.2f"
+                "Aktueller Kurs", format="%.2f"
             ),
             "fair_value": st.column_config.NumberColumn(
-                "Fair Value", format="€ %.2f"
+                "Fair Value", format="%.2f"
+            ),
+            "investing_fair_value": st.column_config.NumberColumn(
+                "Investing FV", format="%.2f"
             ),
             "potential_pct": st.column_config.NumberColumn(
                 "Potenzial", format="%.1f %%"
