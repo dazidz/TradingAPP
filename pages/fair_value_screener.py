@@ -119,6 +119,23 @@ if not df.empty:
     )
     df["sektor"] = df[sector_col].fillna("Standard") if sector_col else "Standard"
 
+    subcat_col = next(
+        (
+            c
+            for c in [
+                "unterkategorie_watchlist",
+                "unterkategorie_cache",
+                "unterkategorie",
+                "sub_kategorie",
+            ]
+            if c in df.columns
+        ),
+        None,
+    )
+    df["unterkategorie"] = (
+        df[subcat_col].fillna("—") if subcat_col else "—"
+    )
+
     raw_gettex_col = next(
         (
             c
@@ -221,24 +238,34 @@ if not df.empty:
 
     df["chart"] = df.apply(make_tv_link, axis=1)
 
-    status_col = "status" if "status" in df.columns else None
+    df_filtered = df.copy()
+
+    status_col = "status" if "status" in df_filtered.columns else None
     if status_col:
-        statuses = df[status_col].dropna().unique().tolist()
+        statuses = df_filtered[status_col].dropna().unique().tolist()
         if statuses:
             selected_status = st.multiselect(
                 "Nach Status filtern:",
                 options=statuses,
                 default=statuses,
             )
-            df_filtered = df[df[status_col].isin(selected_status)].copy()
-        else:
-            df_filtered = df.copy()
-    else:
-        df_filtered = df.copy()
+            df_filtered = df_filtered[df_filtered[status_col].isin(selected_status)]
+
+    subcats = sorted(df_filtered["unterkategorie"].dropna().unique().tolist())
+    if subcats:
+        selected_subcats = st.multiselect(
+            "Nach Unterkategorie filtern:",
+            options=subcats,
+            default=subcats,
+        )
+        df_filtered = df_filtered[
+            df_filtered["unterkategorie"].isin(selected_subcats)
+        ]
 
     target_cols = [
         "unternehmen",
         "sektor",
+        "unterkategorie",
         "land",
         "aktueller_preis",
         "fair_value",
@@ -257,11 +284,6 @@ if not df.empty:
 
     df_display = df_filtered[target_cols].copy()
 
-    st.caption(
-        f"Gefundene Investing-Spalte: `{inv_col}` | Gefüllte Werte: "
-        f"{int(df_display['investing_fair_value'].notna().sum())} von {len(df_display)}"
-    )
-
     st.markdown("### 📊 Bewertungsübersicht")
 
     st.dataframe(
@@ -271,6 +293,7 @@ if not df.empty:
         column_config={
             "unternehmen": st.column_config.TextColumn("Unternehmen", width="medium"),
             "sektor": st.column_config.TextColumn("Sektor"),
+            "unterkategorie": st.column_config.TextColumn("Unterkategorie"),
             "land": st.column_config.TextColumn("Land"),
             "aktueller_preis": st.column_config.NumberColumn(
                 "Aktueller Kurs", format="%.2f"

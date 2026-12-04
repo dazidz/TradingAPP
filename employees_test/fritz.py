@@ -59,6 +59,92 @@ def is_growth_tech(sector_raw: str, info: dict) -> bool:
     )
 
 
+def infer_subcategory(info: dict, fallback_sektor: str = "Standard") -> str:
+    """Leitet eine saubere Unterkategorie aus yfinance sector/industry ab."""
+    ind = str((info or {}).get("industry") or "").strip()
+    sec = str(
+        (info or {}).get("sector") or fallback_sektor or "Standard"
+    ).strip()
+    txt = f"{sec} {ind}".lower()
+
+    rules = [
+        ("Halbleiter", ["semiconductor", "memory", "chip", "wafer"]),
+        (
+            "Software & Cloud",
+            ["software", "cloud", "saas", "cybersecurity", "data"],
+        ),
+        (
+            "Internet & Medien",
+            [
+                "internet content",
+                "internet retail",
+                "interactive media",
+                "advertising",
+            ],
+        ),
+        (
+            "Medizintechnik",
+            ["medical devices", "medical instruments", "diagnostics"],
+        ),
+        (
+            "Pharma & Biotech",
+            ["drug manufacturers", "biotechnology", "pharmaceutical"],
+        ),
+        (
+            "Banken & Finanzen",
+            [
+                "banks",
+                "credit services",
+                "capital markets",
+                "asset management",
+                "financial",
+            ],
+        ),
+        ("Versicherungen", ["insurance"]),
+        ("Schifffahrt", ["marine shipping", "shipping", "freight"]),
+        ("Fluggesellschaften", ["airlines", "airline", "airports"]),
+        ("Auto & Mobilität", ["auto manufacturers", "auto parts", "mobility"]),
+        (
+            "Rohstoffe & Bergbau",
+            [
+                "gold",
+                "silver",
+                "copper",
+                "steel",
+                "mining",
+                "oil & gas",
+                "materials",
+            ],
+        ),
+        (
+            "Energie & Versorger",
+            ["utilities", "renewable", "electric", "gas"],
+        ),
+        ("Telekommunikation", ["telecom"]),
+        (
+            "Konsum & Handel",
+            [
+                "consumer",
+                "retail",
+                "apparel",
+                "food",
+                "beverages",
+                "household",
+            ],
+        ),
+        (
+            "Industrie & Rüstung",
+            ["industrial", "aerospace", "defense", "machinery", "engineering"],
+        ),
+    ]
+
+    for label, keywords in rules:
+        if any(k in txt for k in keywords):
+            return label
+
+    return ind or sec or "Standard"
+
+
 def get_fx_rate(from_curr: str, to_curr: str) -> float:
     """Holt den Wechselkurs von Bilanzwährung (from_curr) in Handelswährung (to_curr)."""
     f_c = str(from_curr or "").strip().upper()
@@ -204,22 +290,9 @@ def calc_investing_style_fv(
     growth_tech: bool = False,
 ) -> float:
     """
-    Exakte Nachbildung der 12 InvestingPro-Modelle (ohne Analystenziele):
-    6 Multiplikator-Modelle:
-      1. KGV-Multiples (P/E)
-      2. EBITDA-Multiples (EV/EBITDA)
-      3. EBIT-Multiples (EV/EBIT)
-      4. Umsatz-Multiples (EV/Revenue)
-      5. KUV-Multiples (P/S)
-      6. KBV-Multiples (P/B)
-    6 DCF-Modelle:
-      7. 5Y DCF Terminal Growth Exit
-      8. 10Y DCF Terminal Growth Exit
-      9. 5Y DCF EBITDA Exit
-     10. 10Y DCF EBITDA Exit
-     11. 5Y DCF Revenue Exit
-     12. 10Y DCF Revenue Exit
-    Ergebnis = arithmetisches Mittel (mean) der validen Modelle.
+    Nachbildung der 12 InvestingPro-Modelle (ohne Analystenziele):
+    6 Multiplikator-Modelle (KGV, EV/EBITDA, EV/EBIT, EV/Revenue, KUV, KBV)
+    + 6 DCF-Modelle (5J & 10J mit Growth-, EBITDA- und Revenue-Exit).
     """
     s_txt = str((info or {}).get("sector") or "").lower()
     i_txt = str((info or {}).get("industry") or "").lower()
@@ -234,7 +307,11 @@ def calc_investing_style_fv(
     total_rev = clean_float(info.get("totalRevenue"), 0.0) * fx_rate
     ebitda = clean_float(info.get("ebitda"), 0.0) * fx_rate
     op_margins = clean_float(info.get("operatingMargins"), 0.0)
-    ebit = (total_rev * op_margins) if (total_rev > 0 and op_margins > 0) else (ebitda * 0.72)
+    ebit = (
+        (total_rev * op_margins)
+        if (total_rev > 0 and op_margins > 0)
+        else (ebitda * 0.72)
+    )
 
     total_cash = clean_float(info.get("totalCash"), 0.0) * fx_rate
     total_debt = clean_float(info.get("totalDebt"), 0.0) * fx_rate
@@ -256,8 +333,7 @@ def calc_investing_style_fv(
 
     models = []
 
-    # --- TEIL A: DIE 6 MULTIPLIKATOR-MODELLE ---
-    # 1. KGV-Multiples (Mischung aus Trailing & Forward EPS)
+    # 1. KGV-Multiples
     eps_blend = 0.0
     if t_eps > 0 and f_eps > 0:
         eps_blend = (t_eps * 0.4) + (f_eps * 0.6)
@@ -266,70 +342,90 @@ def calc_investing_style_fv(
     elif t_eps > 0:
         eps_blend = t_eps
 
-    fair_pe = max(7.5, min((16.5 + wachstum_pct * 0.65) * sector_factor, 30.0 if growth_tech else 25.0))
+    fair_pe = max(
+        7.5,
+        min(
+            (16.5 + wachstum_pct * 0.65) * sector_factor,
+            30.0 if growth_tech else 25.0,
+        ),
+    )
     if eps_blend > 0:
         models.append(eps_blend * fair_pe)
 
     # 2. EBITDA-Multiples (EV/EBITDA)
-    fair_ev_ebitda = max(5.5, min(12.5 * sector_factor, 18.0 if growth_tech else 15.0))
+    fair_ev_ebitda = max(
+        5.5, min(12.5 * sector_factor, 18.0 if growth_tech else 15.0)
+    )
     if ebitda > 0 and shares > 0:
         eq_ebitda = (ebitda * fair_ev_ebitda) + net_cash
         if eq_ebitda > 0:
             models.append(eq_ebitda / shares)
 
     # 3. EBIT-Multiples (EV/EBIT)
-    fair_ev_ebit = max(7.5, min(16.5 * sector_factor, 24.0 if growth_tech else 19.5))
+    fair_ev_ebit = max(
+        7.5, min(16.5 * sector_factor, 24.0 if growth_tech else 19.5)
+    )
     if ebit > 0 and shares > 0:
         eq_ebit = (ebit * fair_ev_ebit) + net_cash
         if eq_ebit > 0:
             models.append(eq_ebit / shares)
 
     # 4. Umsatz-Multiples (EV/Revenue)
-    fair_ev_rev = max(0.6, min(2.4 * sector_factor, 5.0 if growth_tech else 3.2))
+    fair_ev_rev = max(
+        0.6, min(2.4 * sector_factor, 5.0 if growth_tech else 3.2)
+    )
     if total_rev > 0 and shares > 0:
         eq_rev = (total_rev * fair_ev_rev) + net_cash
         if eq_rev > 0:
             models.append(eq_rev / shares)
 
-    # 5. KUV-Multiples (P/S auf Equity-Ebene)
-    rev_per_share = (total_rev / shares) if (total_rev > 0 and shares > 0) else 0.0
-    fair_ps = max(0.5, min(2.1 * sector_factor, 4.5 if growth_tech else 2.8))
+    # 5. KUV-Multiples (P/S)
+    rev_per_share = (
+        (total_rev / shares) if (total_rev > 0 and shares > 0) else 0.0
+    )
+    fair_ps = max(
+        0.5, min(2.1 * sector_factor, 4.5 if growth_tech else 2.8)
+    )
     if rev_per_share > 0:
         models.append(rev_per_share * fair_ps)
 
     # 6. KBV-Multiples (P/B)
-    fair_pb = max(0.8, min(2.3 * sector_factor, 4.5 if growth_tech else 3.0))
+    fair_pb = max(
+        0.8, min(2.3 * sector_factor, 4.5 if growth_tech else 3.0)
+    )
     if book_val > 0:
         models.append(book_val * fair_pb)
 
-    # --- TEIL B: DIE 6 DCF-MODELLE (5J & 10J mit Growth-, EBITDA- und Revenue-Exit) ---
+    # 7.-12. 6 DCF-Modelle (5J & 10J mit Growth-, EBITDA- und Revenue-Exit)
     if fcf_per_share > 0 and not is_shipping:
-        wacc = 0.088 if growth_tech else (0.105 if sector_factor < 0.75 else 0.095)
-        g_stage1 = max(0.03, min(wachstum_pct / 100.0, 0.16 if growth_tech else 0.12))
+        wacc = (
+            0.088
+            if growth_tech
+            else (0.105 if sector_factor < 0.75 else 0.095)
+        )
+        g_stage1 = max(
+            0.03, min(wachstum_pct / 100.0, 0.16 if growth_tech else 0.12)
+        )
         g_terminal = 0.03 if growth_tech else 0.025
 
-        # Hilfsfunktion für 5J- und 10J-Cashflow-Projektion
         def project_fcf(years: int):
             pv = 0.0
             cf = fcf_per_share
             for yr in range(1, years + 1):
-                # Ab Jahr 6 flacht das Wachstum langsam Richtung Terminal Growth ab
                 yr_g = g_stage1 if yr <= 5 else (g_stage1 + g_terminal) / 2.0
-                cf *= (1.0 + yr_g)
+                cf *= 1.0 + yr_g
                 pv += cf / ((1.0 + wacc) ** yr)
             return pv, cf
 
         pv5, cf5 = project_fcf(5)
         pv10, cf10 = project_fcf(10)
 
-        # 7. & 8. DCF Terminal Growth Exit (5Y & 10Y)
         tv5_tg = (cf5 * (1.0 + g_terminal)) / max(0.035, wacc - g_terminal)
         models.append(pv5 + tv5_tg / ((1.0 + wacc) ** 5))
 
         tv10_tg = (cf10 * (1.0 + g_terminal)) / max(0.035, wacc - g_terminal)
         models.append(pv10 + tv10_tg / ((1.0 + wacc) ** 10))
 
-        # 9. & 10. DCF EBITDA Exit (5Y & 10Y)
         if ebitda > 0 and shares > 0:
             ebitda_ps = ebitda / shares
             net_cash_ps = net_cash / shares
@@ -342,7 +438,6 @@ def calc_investing_style_fv(
             tv10_eb = max(0.0, (ebitda_10 * fair_ev_ebitda) + net_cash_ps)
             models.append(pv10 + tv10_eb / ((1.0 + wacc) ** 10))
 
-        # 11. & 12. DCF Revenue Exit (5Y & 10Y)
         if rev_per_share > 0:
             net_cash_ps = net_cash / shares if shares > 0 else 0.0
             rev_5 = rev_per_share * ((1.0 + g_stage1) ** 5)
@@ -355,14 +450,38 @@ def calc_investing_style_fv(
             models.append(pv10 + tv10_rev / ((1.0 + wacc) ** 10))
 
     upper_mult = 2.2 if growth_tech else (1.35 if is_shipping else 1.85)
-    valid_models = [m for m in models if (preis * 0.45) <= m <= (preis * upper_mult)]
+    valid_models = [
+        m for m in models if (preis * 0.45) <= m <= (preis * upper_mult)
+    ]
 
     if not valid_models:
         return preis
 
-    # Exakt wie InvPro: arithmetisches Mittel über alle aktiven Teilmodelle
     inv_fv = statistics.mean(valid_models)
     return max(preis * 0.5, min(inv_fv, preis * upper_mult))
+
+
+def _insert_cache_with_fallback(chunk: list):
+    """Schreibt Daten in fair_value_cache und lässt optionale Spalten weg, falls in DB noch nicht angelegt."""
+    optional_cols = {"waehrung", "unterkategorie"}
+    try:
+        supabase.table("fair_value_cache").insert(chunk).execute()
+        return
+    except Exception:
+        pass
+
+    # Schrittweise nur fehlende optionale Spalten entfernen
+    current = [dict(item) for item in chunk]
+    for col in optional_cols:
+        for row in current:
+            row.pop(col, None)
+        try:
+            supabase.table("fair_value_cache").insert(current).execute()
+            return
+        except Exception:
+            continue
+
+    supabase.table("fair_value_cache").insert(current).execute()
 
 
 def fritz_run_daily_prep():
@@ -397,6 +516,9 @@ def fritz_run_daily_prep():
             or row.get("strategy_kategorie")
             or "Standard"
         )
+        existing_subcat = str(
+            row.get("unterkategorie") or row.get("sub_kategorie") or ""
+        ).strip()
 
         db_preis = clean_float(
             row.get("current_price") or row.get("aktueller_preis"), 0.0
@@ -415,7 +537,11 @@ def fritz_run_daily_prep():
             info = stock.info or {}
 
             trade_curr = str(info.get("currency") or "EUR").strip().upper()
-            fin_curr = str(info.get("financialCurrency") or trade_curr).strip().upper()
+            fin_curr = (
+                str(info.get("financialCurrency") or trade_curr)
+                .strip()
+                .upper()
+            )
             fx_rate = get_fx_rate(fin_curr, trade_curr)
 
             live_preis = clean_float(
@@ -450,13 +576,16 @@ def fritz_run_daily_prep():
                         )
                         capex = abs(
                             clean_float(
-                                cf_stmt.loc["Capital Expenditure"].iloc[0], 0.0
+                                cf_stmt.loc["Capital Expenditure"].iloc[0],
+                                0.0,
                             )
                             if "Capital Expenditure" in cf_stmt.index
                             else 0.0
                         )
                         if shares_out > 0:
-                            fcf_from_stmt = ((op_cf - capex) / shares_out) * fx_rate
+                            fcf_from_stmt = (
+                                (op_cf - capex) / shares_out
+                            ) * fx_rate
                 except Exception:
                     pass
 
@@ -481,6 +610,15 @@ def fritz_run_daily_prep():
 
         if preis <= 0:
             continue
+
+        unterkategorie = existing_subcat or infer_subcategory(info, sektor)
+        if not existing_subcat and unterkategorie:
+            try:
+                supabase.table("watchlist").update(
+                    {"unterkategorie": unterkategorie}
+                ).eq("ticker", ticker_clean).execute()
+            except Exception:
+                pass
 
         bank_mode = is_bank_or_financial(sektor, info)
         growth_tech = is_growth_tech(sektor, info)
@@ -531,6 +669,7 @@ def fritz_run_daily_prep():
             "ticker": ticker_clean,
             "name": str(name),
             "sektor": str(sektor),
+            "unterkategorie": str(unterkategorie),
             "waehrung": trade_curr,
             "aktueller_preis": round(preis, 2),
             "fair_value": round(fair_value, 2),
@@ -562,22 +701,17 @@ def fritz_run_daily_prep():
 
     if processed_results:
         try:
-            supabase.table("fair_value_cache").delete().neq("ticker", "DUMMY").execute()
+            supabase.table("fair_value_cache").delete().neq(
+                "ticker", "DUMMY"
+            ).execute()
 
             chunk_size = 500
             for i in range(0, len(processed_results), chunk_size):
                 chunk = processed_results[i : i + chunk_size]
-                try:
-                    supabase.table("fair_value_cache").insert(chunk).execute()
-                except Exception:
-                    sanitized = [
-                        {k: v for k, v in item.items() if k != "waehrung"}
-                        for item in chunk
-                    ]
-                    supabase.table("fair_value_cache").insert(sanitized).execute()
+                _insert_cache_with_fallback(chunk)
 
             print(
-                f"✅ Fritz hat {len(processed_results)} Titel mit der 12-Modelle-InvPro-Logik aufbereitet!"
+                f"✅ Fritz hat {len(processed_results)} Titel inklusive Unterkategorien & Investing-FV aufbereitet!"
             )
         except Exception as e:
             print(f"❌ Fehler beim Speichern durch Fritz in Supabase: {e}")

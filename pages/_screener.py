@@ -72,7 +72,9 @@ def get_ema_stats_bulk(tickers):
                 )
                 if len(series) >= 20:
                     ema20 = series.ewm(span=20, adjust=False).mean().iloc[-1]
-                    stats[ticker] = float(((series.iloc[-1] - ema20) / ema20) * 100)
+                    stats[ticker] = float(
+                        ((series.iloc[-1] - ema20) / ema20) * 100
+                    )
             except Exception:
                 stats[ticker] = None
     except Exception:
@@ -151,7 +153,9 @@ def add_invest_watchlist_ticker(ticker: str):
 def remove_invest_watchlist_ticker(ticker: str):
     t = str(ticker).strip().upper()
     st.session_state["local_invest_watchlist"] = [
-        x for x in st.session_state.get("local_invest_watchlist", []) if x != t
+        x
+        for x in st.session_state.get("local_invest_watchlist", [])
+        if x != t
     ]
     try:
         supabase.table("invest_watchlist").delete().eq("ticker", t).execute()
@@ -168,6 +172,15 @@ try:
     fav_tickers = (
         [row["ticker"] for row in fav_response.data] if fav_response.data else []
     )
+
+    wl_sub_res = supabase.table("watchlist").select("ticker, unterkategorie").execute()
+    subcat_map = {}
+    if wl_sub_res.data:
+        for wrow in wl_sub_res.data:
+            t_key = str(wrow.get("ticker") or "").strip().upper()
+            u_val = str(wrow.get("unterkategorie") or "").strip()
+            if t_key and u_val:
+                subcat_map[t_key] = u_val
 
     if not df.empty:
         df = df.drop_duplicates(
@@ -205,6 +218,15 @@ try:
         ]:
             if col not in df.columns:
                 df[col] = ""
+
+        df["ticker_clean"] = df["ticker"].astype(str).str.strip().str.upper()
+        if "unterkategorie" not in df.columns:
+            df["unterkategorie"] = ""
+        df["unterkategorie"] = df.apply(
+            lambda r: str(r.get("unterkategorie") or "").strip()
+            or subcat_map.get(r["ticker_clean"], "—"),
+            axis=1,
+        )
 
         df["is_favorite"] = df["ticker"].isin(fav_tickers)
         df["Chart"] = df["gettex_ticker"].apply(
@@ -249,7 +271,7 @@ try:
                 ],
             )
 
-        # Passendes Subset für den gewählten Filter ziehen (damit nur relevante Signale gewichtet werden)
+        # Passendes Subset für den gewählten Filter ziehen
         df_filtered = df.copy()
         if signal_choice == "ELITE":
             df_filtered = df_filtered[df_filtered["signal_type"].apply(is_elite)]
@@ -277,7 +299,9 @@ try:
             )
 
             if not sector_base.empty and not df_filtered.empty:
-                valid_perf = df_filtered.dropna(subset=["Performance (%)", "sector"])
+                valid_perf = df_filtered.dropna(
+                    subset=["Performance (%)", "sector"]
+                )
                 valid_perf = valid_perf[valid_perf["sector"] != ""]
 
                 perf_agg = (
@@ -287,7 +311,9 @@ try:
                     .rename(columns={"Performance (%)": "avg_perf_since_signal"})
                 )
 
-                df_valid = pd.merge(sector_base, perf_agg, on="sector", how="inner")
+                df_valid = pd.merge(
+                    sector_base, perf_agg, on="sector", how="inner"
+                )
 
                 valid_sectors = set(df_valid["sector"])
                 ignored_sectors = [
@@ -330,11 +356,15 @@ try:
                                 title="Chancen-Score (Quote × Frische)",
                                 axis=alt.Axis(format=".1f"),
                             ),
-                            y=alt.Y("sector:N", sort="-x", title="Sektor"),
+                            y=alt.Y(
+                                "sector:N", sort="-x", title="Sektor"
+                            ),
                             tooltip=[
                                 "sector",
                                 alt.Tooltip(
-                                    "opportunity_score:Q", format=".1f", title="Score"
+                                    "opportunity_score:Q",
+                                    format=".1f",
+                                    title="Score",
                                 ),
                                 alt.Tooltip(
                                     "avg_perf_since_signal:Q",
@@ -377,16 +407,23 @@ try:
                             "sector:N",
                             sort="-x",
                             title="Sektor",
-                            axis=alt.Axis(values=sector_base["sector"].tolist()),
+                            axis=alt.Axis(
+                                values=sector_base["sector"].tolist()
+                            ),
                         ),
                         tooltip=[
                             "sector",
                             alt.Tooltip(
-                                "signal_quota_percent:Q", format=".1f", title="Quote (%)"
+                                "signal_quota_percent:Q",
+                                format=".1f",
+                                title="Quote (%)",
                             ),
-                            alt.Tooltip("signal_tickers:Q", title="Ticker mit Signal"),
                             alt.Tooltip(
-                                "total_tickers:Q", title="Gesamt Ticker im Sektor"
+                                "signal_tickers:Q", title="Ticker mit Signal"
+                            ),
+                            alt.Tooltip(
+                                "total_tickers:Q",
+                                title="Gesamt Ticker im Sektor",
                             ),
                         ],
                     )
@@ -421,7 +458,9 @@ try:
             "💎 Invest Watchlist",
         ])
 
-        def show_table(df_subset, category_type="default", is_total_view=False):
+        def show_table(
+            df_subset, category_type="default", is_total_view=False
+        ):
             d = df_subset.copy()
             if d.empty:
                 st.info("Keine Daten für diese Filtereinstellung vorhanden.")
@@ -474,6 +513,7 @@ try:
                     "Performance (%)",
                     "candle_time",
                     "sector",
+                    "unterkategorie",
                     "signal_type",
                     "gettex_ticker",
                 ]
@@ -485,6 +525,7 @@ try:
                     "Performance (%)",
                     "candle_time",
                     "sector",
+                    "unterkategorie",
                     "signal_type",
                     "gettex_ticker",
                 ]
@@ -494,12 +535,17 @@ try:
                 "company_name_formatted": st.column_config.TextColumn(
                     "Firma", disabled=True
                 ),
-                "Chart": st.column_config.LinkColumn("Link", display_text="📈 Öffnen"),
+                "Chart": st.column_config.LinkColumn(
+                    "Link", display_text="📈 Öffnen"
+                ),
                 "Performance (%)": st.column_config.NumberColumn(
                     "Performance", format="%.2f%%"
                 ),
                 "candle_time": st.column_config.TextColumn("Candle Time"),
                 "sector": st.column_config.TextColumn("Sektor", disabled=True),
+                "unterkategorie": st.column_config.TextColumn(
+                    "Unterkategorie", disabled=True
+                ),
                 "signal_type": st.column_config.TextColumn(
                     "Signal Type", disabled=True
                 ),
@@ -617,6 +663,11 @@ try:
 
                 if dip_data:
                     df_dip = pd.DataFrame(dip_data)
+                    if "unterkategorie" not in df_dip.columns:
+                        df_dip["unterkategorie"] = "—"
+                    else:
+                        df_dip["unterkategorie"] = df_dip["unterkategorie"].fillna("—")
+
                     df_dip["Chart"] = df_dip.get(
                         "gettex_ticker", pd.Series(dtype=str)
                     ).apply(
@@ -637,6 +688,7 @@ try:
                         "company_name",
                         "Chart",
                         "sector",
+                        "unterkategorie",
                         "country",
                         "current_price",
                         "ath",
@@ -653,6 +705,9 @@ try:
                             "Link", display_text="📈 Öffnen"
                         ),
                         "sector": st.column_config.TextColumn("Sektor", disabled=True),
+                        "unterkategorie": st.column_config.TextColumn(
+                            "Unterkategorie", disabled=True
+                        ),
                         "country": st.column_config.TextColumn("Land", disabled=True),
                         "current_price": st.column_config.NumberColumn(
                             "Aktueller Kurs", format="€%.2f"
@@ -789,6 +844,24 @@ try:
                         else "Standard"
                     )
 
+                    subcat_col_inv = next(
+                        (
+                            c
+                            for c in [
+                                "unterkategorie_wl",
+                                "unterkategorie_fv",
+                                "unterkategorie",
+                            ]
+                            if c in df_inv_view.columns
+                        ),
+                        None,
+                    )
+                    df_inv_view["unterkategorie"] = (
+                        df_inv_view[subcat_col_inv].fillna("—")
+                        if subcat_col_inv
+                        else "—"
+                    )
+
                     price_col_inv = next(
                         (
                             c
@@ -824,7 +897,10 @@ try:
                         & (df_inv_view["kurs_eur"] > 0)
                         & df_inv_view["fair_value_eur"].notna(),
                         (
-                            (df_inv_view["fair_value_eur"] - df_inv_view["kurs_eur"])
+                            (
+                                df_inv_view["fair_value_eur"]
+                                - df_inv_view["kurs_eur"]
+                            )
                             / df_inv_view["kurs_eur"]
                         )
                         * 100.0,
@@ -835,110 +911,76 @@ try:
                         & (df_inv_view["kurs_eur"] > 0)
                         & df_inv_view["kombi_fv_eur"].notna(),
                         (
-                            (df_inv_view["kombi_fv_eur"] - df_inv_view["kurs_eur"])
+                            (
+                                df_inv_view["kombi_fv_eur"]
+                                - df_inv_view["kurs_eur"]
+                            )
                             / df_inv_view["kurs_eur"]
                         )
                         * 100.0,
                         np.nan,
                     )
 
-                    if "status" not in df_inv_view.columns:
-                        df_inv_view["status"] = "—"
-
-                    gettex_col_inv = next(
-                        (
-                            c
-                            for c in ["gettex_ticker_wl", "gettex_ticker"]
-                            if c in df_inv_view.columns
-                        ),
-                        None,
-                    )
-                    df_inv_view["chart_url"] = df_inv_view.apply(
-                        lambda r: (
-                            f"https://www.tradingview.com/chart/?symbol={r[gettex_col_inv]}"
-                            if gettex_col_inv
-                            and r.get(gettex_col_inv)
-                            and pd.notna(r.get(gettex_col_inv))
-                            else ""
-                        ),
-                        axis=1,
-                    )
-
-                    df_inv_view["Entfernen"] = False
-
-                    inv_display_cols = [
-                        "Entfernen",
+                    inv_cols = [
                         "unternehmen",
                         "ticker",
                         "sektor",
+                        "unterkategorie",
                         "kurs_eur",
                         "fair_value_eur",
                         "investing_fv_eur",
                         "kombi_fv_eur",
                         "potenzial_pct",
                         "kombi_potenzial_pct",
-                        "status",
-                        "chart_url",
                     ]
                     existing_inv_cols = [
-                        c for c in inv_display_cols if c in df_inv_view.columns
+                        c for c in inv_cols if c in df_inv_view.columns
                     ]
 
-                    edited_inv = st.data_editor(
+                    st.dataframe(
                         df_inv_view[existing_inv_cols],
                         hide_index=True,
                         use_container_width=True,
                         column_config={
-                            "Entfernen": st.column_config.CheckboxColumn(
-                                "Entfernen", default=False
-                            ),
                             "unternehmen": st.column_config.TextColumn(
-                                "Unternehmen", disabled=True
+                                "Unternehmen"
                             ),
-                            "ticker": st.column_config.TextColumn(
-                                "Ticker", disabled=True
-                            ),
-                            "sektor": st.column_config.TextColumn(
-                                "Sektor", disabled=True
+                            "ticker": st.column_config.TextColumn("Ticker"),
+                            "sektor": st.column_config.TextColumn("Sektor"),
+                            "unterkategorie": st.column_config.TextColumn(
+                                "Unterkategorie"
                             ),
                             "kurs_eur": st.column_config.NumberColumn(
-                                "Kurs", format="€ %.2f", disabled=True
+                                "Kurs", format="%.2f"
                             ),
                             "fair_value_eur": st.column_config.NumberColumn(
-                                "Fair Value", format="€ %.2f", disabled=True
+                                "Buffett FV", format="%.2f"
                             ),
                             "investing_fv_eur": st.column_config.NumberColumn(
-                                "Investing FV", format="€ %.2f", disabled=True
+                                "Investing FV", format="%.2f"
                             ),
                             "kombi_fv_eur": st.column_config.NumberColumn(
-                                "Kombi FV (2:1)", format="€ %.2f", disabled=True
+                                "Kombi FV", format="%.2f"
                             ),
                             "potenzial_pct": st.column_config.NumberColumn(
-                                "Potenzial", format="%.1f %%", disabled=True
+                                "FV-Potenzial", format="%.1f%%"
                             ),
                             "kombi_potenzial_pct": st.column_config.NumberColumn(
-                                "Kombi-Potenzial", format="%.1f %%", disabled=True
-                            ),
-                            "status": st.column_config.TextColumn(
-                                "Bewertung", disabled=True
-                            ),
-                            "chart_url": st.column_config.LinkColumn(
-                                "Chart", display_text="📈 Öffnen"
+                                "Kombi-Potenzial", format="%.1f%%"
                             ),
                         },
                     )
 
-                    to_remove = edited_inv[edited_inv["Entfernen"] == True]
-                    if not to_remove.empty:
-                        for idx in to_remove.index:
-                            remove_invest_watchlist_ticker(df_inv_view.loc[idx, "ticker"])
+                    to_remove = st.selectbox(
+                        "Aktie aus Invest Watchlist entfernen:",
+                        options=[""] + selected_invest_tickers,
+                    )
+                    if to_remove and st.button("🗑️ Entfernen"):
+                        remove_invest_watchlist_ticker(to_remove)
                         st.rerun()
 
             except Exception as e:
                 st.error(f"Fehler beim Laden der Invest Watchlist: {e}")
 
-    else:
-        st.info("Keine Daten in der Supabase-Datenbank vorhanden.")
-
 except Exception as e:
-    st.error(f"Fehler: {e}")
+    st.error(f"Fehler beim Laden der Daten: {e}")
