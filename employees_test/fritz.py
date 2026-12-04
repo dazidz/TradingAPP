@@ -96,8 +96,17 @@ def get_sector_factor(sector_raw: str, info: dict = None) -> float:
     if is_growth_tech(sector_raw, info or {}):
         return 1.15
     s = str(sector_raw or "").lower()
+    ind = str((info or {}).get("industry") or "").lower()
+    combined = f"{s} {ind}"
+
+    if any(k in combined for k in ["shipping", "marine", "freight"]):
+        return 0.50
+    if any(k in combined for k in ["airline", "airlines", "travel", "airports"]):
+        return 1.00
+    if any(k in combined for k in ["gold", "silver", "mining", "precious"]):
+        return 0.95
     if any(
-        k in s
+        k in combined
         for k in [
             "auto",
             "cyclical",
@@ -107,15 +116,15 @@ def get_sector_factor(sector_raw: str, info: dict = None) -> float:
             "energy",
         ]
     ):
-        return 0.65
+        return 0.68
     if any(
-        k in s
+        k in combined
         for k in ["utilit", "real estate", "telecom", "communication"]
     ):
-        return 0.75
-    if any(k in s for k in ["health", "biotech"]):
-        return 1.05
-    return 0.85
+        return 0.78
+    if any(k in combined for k in ["health", "biotech", "medical"]):
+        return 1.10
+    return 0.88
 
 
 def calc_buffett_fv(
@@ -130,9 +139,8 @@ def calc_buffett_fv(
 ) -> float:
     """
     Streng nach Buffett-Kriterien:
-    - Fokus auf Owner Earnings / nachhaltigen Free Cash Flow & Eigenkapitalrendite (ROE)
-    - Konservativer Rendite-/Diskontierungsanspruch (keine Analystenziele)
-    - Bei Banken/Versicherungen kein FCF-Modell, sondern konservativer Eigenkapital-/Buchwert- & Ertragsansatz
+    - Owner Earnings / nachhaltiger Free Cash Flow & Eigenkapitalrendite (ROE)
+    - Konservativer Rendite-/Diskontierungsanspruch (ohne Analystenziele)
     """
     roe = clean_float((info or {}).get("returnOnEquity"), 0.0)
     if 0 < roe < 1.0:
@@ -145,7 +153,6 @@ def calc_buffett_fv(
     book_val = clean_float((info or {}).get("bookValue"), 0.0) * fx_rate
 
     if bank_mode:
-        # Buffett bei Banken: dauerhafte ROE (>=12% stark, <10% schwach) + konservativer KBV-Anker
         pb_mult = max(0.75, min(0.85 + (roe_pct - 10.0) * 0.03, 1.35))
         candidates = []
         if book_val > 0:
@@ -157,15 +164,12 @@ def calc_buffett_fv(
         buffett_val = statistics.mean(candidates)
         return max(preis * 0.5, min(buffett_val, preis * 1.4))
 
-    # Konservatives Wachstums-Cap für Buffett (max. 10% p.a.)
     g_buffett = max(0.0, min(wachstum_pct / 100.0, 0.10))
-    # Diskontierungs-/Zielrendite: strenger als Markt (mind. 10%, bei Zyklikern 11.5%)
     discount_rate = 0.115 if sector_factor < 0.75 else 0.10
     term_growth = min(g_buffett * 0.4, 0.03)
 
     candidates = []
 
-    # 1. Owner-Earnings-DCF (7 Jahre Cashflow + konservativer Terminal Value)
     if fcf_per_share > 0:
         pv_fcf = 0.0
         cf = fcf_per_share
@@ -178,7 +182,6 @@ def calc_buffett_fv(
         pv_terminal = terminal_val / ((1.0 + discount_rate) ** 7)
         candidates.append(pv_fcf + pv_terminal)
 
-    # 2. Konservative Gewinn-Kapitalisierung (nur bei solider ROE >= 12% und positivem EPS)
     if eps > 0 and roe_pct >= 10.0:
         cap_pe = max(9.0, min(11.0 + (g_buffett * 100.0) * 0.6, 18.0))
         candidates.append(eps * cap_pe)
@@ -187,7 +190,6 @@ def calc_buffett_fv(
         return preis
 
     buffett_fv = statistics.mean(candidates)
-    # Sicherheitsmarge / Begrenzung gegen extreme Übertreibungen
     return max(preis * 0.45, min(buffett_fv, preis * 1.75))
 
 
@@ -202,82 +204,165 @@ def calc_investing_style_fv(
     growth_tech: bool = False,
 ) -> float:
     """
-    Kalibriertes Multi-Modell im Stil von Investing (DCF, KGV, EV/EBITDA, KBV)
-    anhand der bisherigen Stichproben.
+    Exakte Nachbildung der 12 InvestingPro-Modelle (ohne Analystenziele):
+    6 Multiplikator-Modelle:
+      1. KGV-Multiples (P/E)
+      2. EBITDA-Multiples (EV/EBITDA)
+      3. EBIT-Multiples (EV/EBIT)
+      4. Umsatz-Multiples (EV/Revenue)
+      5. KUV-Multiples (P/S)
+      6. KBV-Multiples (P/B)
+    6 DCF-Modelle:
+      7. 5Y DCF Terminal Growth Exit
+      8. 10Y DCF Terminal Growth Exit
+      9. 5Y DCF EBITDA Exit
+     10. 10Y DCF EBITDA Exit
+     11. 5Y DCF Revenue Exit
+     12. 10Y DCF Revenue Exit
+    Ergebnis = arithmetisches Mittel (mean) der validen Modelle.
     """
-    models = []
-    max_g = 0.18 if growth_tech else 0.15
-    g = max(0.02, min(wachstum_pct / 100.0, max_g))
+    s_txt = str((info or {}).get("sector") or "").lower()
+    i_txt = str((info or {}).get("industry") or "").lower()
+    combined = f"{s_txt} {i_txt}"
+    is_shipping = any(k in combined for k in ["shipping", "marine", "freight"])
 
     t_eps = clean_float(info.get("trailingEps"), 0.0) * fx_rate
     f_eps = clean_float(info.get("forwardEps"), 0.0) * fx_rate
     book_val = clean_float(info.get("bookValue"), 0.0) * fx_rate
+    shares = clean_float(info.get("sharesOutstanding"), 0.0)
+
+    total_rev = clean_float(info.get("totalRevenue"), 0.0) * fx_rate
+    ebitda = clean_float(info.get("ebitda"), 0.0) * fx_rate
+    op_margins = clean_float(info.get("operatingMargins"), 0.0)
+    ebit = (total_rev * op_margins) if (total_rev > 0 and op_margins > 0) else (ebitda * 0.72)
+
+    total_cash = clean_float(info.get("totalCash"), 0.0) * fx_rate
+    total_debt = clean_float(info.get("totalDebt"), 0.0) * fx_rate
+    net_cash = total_cash - total_debt
 
     if bank_mode:
+        models = []
         bank_pe = max(8.0, min(9.5 + wachstum_pct * 0.15, 11.5))
         if t_eps > 0:
             models.append(t_eps * bank_pe)
         if f_eps > 0:
             models.append(f_eps * bank_pe)
-            models.append(f_eps * bank_pe)
         if book_val > 0:
             models.append(book_val * 1.05)
-
         valid_models = [m for m in models if (preis * 0.5) <= m <= (preis * 1.45)]
         if not valid_models:
             return preis
-        inv_fv = (statistics.median(valid_models) * 0.6) + (
-            statistics.mean(valid_models) * 0.4
-        )
-        return max(preis * 0.6, min(inv_fv, preis * 1.35))
+        return max(preis * 0.6, min(statistics.mean(valid_models), preis * 1.35))
 
-    if fcf_per_share > 0:
-        r = 0.09 if growth_tech else 0.10
-        tg = 0.03 if growth_tech else 0.025
-        pv_fcf = 0.0
-        cf = fcf_per_share
-        for year in range(1, 6):
-            cf *= 1.0 + g
-            pv_fcf += cf / ((1.0 + r) ** year)
-        terminal_val = (cf * (1.0 + tg)) / (r - tg)
-        pv_terminal = terminal_val / ((1.0 + r) ** 5)
-        dcf_val = (pv_fcf + pv_terminal) * (0.85 + 0.15 * sector_factor)
-        models.append(dcf_val)
+    models = []
 
-    max_pe = 30.0 if growth_tech else 24.0
-    base_pe = (14.5 + (wachstum_pct * 0.65)) * sector_factor
-    fair_pe = max(7.5, min(base_pe, max_pe))
-    if t_eps > 0:
-        models.append(t_eps * fair_pe)
-    if f_eps > 0:
-        models.append(f_eps * fair_pe)
-        models.append(f_eps * fair_pe)
+    # --- TEIL A: DIE 6 MULTIPLIKATOR-MODELLE ---
+    # 1. KGV-Multiples (Mischung aus Trailing & Forward EPS)
+    eps_blend = 0.0
+    if t_eps > 0 and f_eps > 0:
+        eps_blend = (t_eps * 0.4) + (f_eps * 0.6)
+    elif f_eps > 0:
+        eps_blend = f_eps
+    elif t_eps > 0:
+        eps_blend = t_eps
 
-    ebitda = clean_float(info.get("ebitda"), 0.0) * fx_rate
-    shares = clean_float(info.get("sharesOutstanding"), 0.0)
-    total_cash = clean_float(info.get("totalCash"), 0.0) * fx_rate
-    total_debt = clean_float(info.get("totalDebt"), 0.0) * fx_rate
+    fair_pe = max(7.5, min((16.5 + wachstum_pct * 0.65) * sector_factor, 30.0 if growth_tech else 25.0))
+    if eps_blend > 0:
+        models.append(eps_blend * fair_pe)
+
+    # 2. EBITDA-Multiples (EV/EBITDA)
+    fair_ev_ebitda = max(5.5, min(12.5 * sector_factor, 18.0 if growth_tech else 15.0))
     if ebitda > 0 and shares > 0:
-        max_ev = 18.0 if growth_tech else 14.0
-        fair_ev_mult = max(6.0, min(11.5 * sector_factor, max_ev))
-        fair_ev = ebitda * fair_ev_mult
-        equity_val = fair_ev + total_cash - total_debt
-        if equity_val > 0:
-            models.append(equity_val / shares)
+        eq_ebitda = (ebitda * fair_ev_ebitda) + net_cash
+        if eq_ebitda > 0:
+            models.append(eq_ebitda / shares)
 
+    # 3. EBIT-Multiples (EV/EBIT)
+    fair_ev_ebit = max(7.5, min(16.5 * sector_factor, 24.0 if growth_tech else 19.5))
+    if ebit > 0 and shares > 0:
+        eq_ebit = (ebit * fair_ev_ebit) + net_cash
+        if eq_ebit > 0:
+            models.append(eq_ebit / shares)
+
+    # 4. Umsatz-Multiples (EV/Revenue)
+    fair_ev_rev = max(0.6, min(2.4 * sector_factor, 5.0 if growth_tech else 3.2))
+    if total_rev > 0 and shares > 0:
+        eq_rev = (total_rev * fair_ev_rev) + net_cash
+        if eq_rev > 0:
+            models.append(eq_rev / shares)
+
+    # 5. KUV-Multiples (P/S auf Equity-Ebene)
+    rev_per_share = (total_rev / shares) if (total_rev > 0 and shares > 0) else 0.0
+    fair_ps = max(0.5, min(2.1 * sector_factor, 4.5 if growth_tech else 2.8))
+    if rev_per_share > 0:
+        models.append(rev_per_share * fair_ps)
+
+    # 6. KBV-Multiples (P/B)
+    fair_pb = max(0.8, min(2.3 * sector_factor, 4.5 if growth_tech else 3.0))
     if book_val > 0:
-        max_pb = 4.5 if growth_tech else 2.5
-        fair_pb = max(0.85, min(2.0 * sector_factor, max_pb))
         models.append(book_val * fair_pb)
 
-    valid_models = [m for m in models if (preis * 0.45) <= m <= (preis * 2.2)]
+    # --- TEIL B: DIE 6 DCF-MODELLE (5J & 10J mit Growth-, EBITDA- und Revenue-Exit) ---
+    if fcf_per_share > 0 and not is_shipping:
+        wacc = 0.088 if growth_tech else (0.105 if sector_factor < 0.75 else 0.095)
+        g_stage1 = max(0.03, min(wachstum_pct / 100.0, 0.16 if growth_tech else 0.12))
+        g_terminal = 0.03 if growth_tech else 0.025
+
+        # Hilfsfunktion für 5J- und 10J-Cashflow-Projektion
+        def project_fcf(years: int):
+            pv = 0.0
+            cf = fcf_per_share
+            for yr in range(1, years + 1):
+                # Ab Jahr 6 flacht das Wachstum langsam Richtung Terminal Growth ab
+                yr_g = g_stage1 if yr <= 5 else (g_stage1 + g_terminal) / 2.0
+                cf *= (1.0 + yr_g)
+                pv += cf / ((1.0 + wacc) ** yr)
+            return pv, cf
+
+        pv5, cf5 = project_fcf(5)
+        pv10, cf10 = project_fcf(10)
+
+        # 7. & 8. DCF Terminal Growth Exit (5Y & 10Y)
+        tv5_tg = (cf5 * (1.0 + g_terminal)) / max(0.035, wacc - g_terminal)
+        models.append(pv5 + tv5_tg / ((1.0 + wacc) ** 5))
+
+        tv10_tg = (cf10 * (1.0 + g_terminal)) / max(0.035, wacc - g_terminal)
+        models.append(pv10 + tv10_tg / ((1.0 + wacc) ** 10))
+
+        # 9. & 10. DCF EBITDA Exit (5Y & 10Y)
+        if ebitda > 0 and shares > 0:
+            ebitda_ps = ebitda / shares
+            net_cash_ps = net_cash / shares
+            ebitda_5 = ebitda_ps * ((1.0 + g_stage1) ** 5)
+            tv5_eb = max(0.0, (ebitda_5 * fair_ev_ebitda) + net_cash_ps)
+            models.append(pv5 + tv5_eb / ((1.0 + wacc) ** 5))
+
+            g_mid = (g_stage1 + g_terminal) / 2.0
+            ebitda_10 = ebitda_5 * ((1.0 + g_mid) ** 5)
+            tv10_eb = max(0.0, (ebitda_10 * fair_ev_ebitda) + net_cash_ps)
+            models.append(pv10 + tv10_eb / ((1.0 + wacc) ** 10))
+
+        # 11. & 12. DCF Revenue Exit (5Y & 10Y)
+        if rev_per_share > 0:
+            net_cash_ps = net_cash / shares if shares > 0 else 0.0
+            rev_5 = rev_per_share * ((1.0 + g_stage1) ** 5)
+            tv5_rev = max(0.0, (rev_5 * fair_ev_rev) + net_cash_ps)
+            models.append(pv5 + tv5_rev / ((1.0 + wacc) ** 5))
+
+            g_mid = (g_stage1 + g_terminal) / 2.0
+            rev_10 = rev_5 * ((1.0 + g_mid) ** 5)
+            tv10_rev = max(0.0, (rev_10 * fair_ev_rev) + net_cash_ps)
+            models.append(pv10 + tv10_rev / ((1.0 + wacc) ** 10))
+
+    upper_mult = 2.2 if growth_tech else (1.35 if is_shipping else 1.85)
+    valid_models = [m for m in models if (preis * 0.45) <= m <= (preis * upper_mult)]
+
     if not valid_models:
         return preis
 
-    med = statistics.median(valid_models)
-    avg = statistics.mean(valid_models)
-    inv_fv = (med * 0.5) + (avg * 0.5)
-    return max(preis * 0.5, min(inv_fv, preis * 1.9))
+    # Exakt wie InvPro: arithmetisches Mittel über alle aktiven Teilmodelle
+    inv_fv = statistics.mean(valid_models)
+    return max(preis * 0.5, min(inv_fv, preis * upper_mult))
 
 
 def fritz_run_daily_prep():
@@ -404,7 +489,6 @@ def fritz_run_daily_prep():
         max_growth_pct = 18.0 if growth_tech else 12.0
         wachstum = max(0.0, min(raw_growth * 100, max_growth_pct))
 
-        # 1. Strenger Buffett-Fair-Value (fair_value)
         fair_value = calc_buffett_fv(
             info=info,
             preis=preis,
@@ -416,7 +500,6 @@ def fritz_run_daily_prep():
             bank_mode=bank_mode,
         )
 
-        # 2. Investing-Multi-Modell Fair Value (investing_fair_value)
         investing_fv = calc_investing_style_fv(
             info=info,
             preis=preis,
@@ -463,6 +546,10 @@ def fritz_run_daily_prep():
     if processed_results:
         for sample in processed_results:
             if sample["ticker"] in (
+                "COO",
+                "CDE",
+                "DAC",
+                "AF.PA",
                 "GOOGL",
                 "BNP.PA",
                 "BMW.DE",
@@ -490,7 +577,7 @@ def fritz_run_daily_prep():
                     supabase.table("fair_value_cache").insert(sanitized).execute()
 
             print(
-                f"✅ Fritz hat {len(processed_results)} Titel mit Buffett-FV & Investing-FV aufbereitet!"
+                f"✅ Fritz hat {len(processed_results)} Titel mit der 12-Modelle-InvPro-Logik aufbereitet!"
             )
         except Exception as e:
             print(f"❌ Fehler beim Speichern durch Fritz in Supabase: {e}")
