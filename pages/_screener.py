@@ -163,6 +163,54 @@ def remove_invest_watchlist_ticker(ticker: str):
         pass
 
 
+def calc_subcat_quotas(df_sig_subset: pd.DataFrame, wl_subcat_counts: dict) -> pd.DataFrame:
+    """Berechnet Signal-Quote (%) pro Unterkategorie relativ zur Watchlist."""
+    if df_sig_subset.empty:
+        return pd.DataFrame(
+            columns=[
+                "unterkategorie",
+                "signal_quota_percent",
+                "signal_tickers",
+                "total_tickers",
+            ]
+        )
+
+    valid = df_sig_subset.copy()
+    valid["unterkategorie"] = valid["unterkategorie"].fillna("").astype(str).str.strip()
+    valid = valid[(valid["unterkategorie"] != "") & (valid["unterkategorie"] != "—")]
+    if valid.empty:
+        return pd.DataFrame(
+            columns=[
+                "unterkategorie",
+                "signal_quota_percent",
+                "signal_tickers",
+                "total_tickers",
+            ]
+        )
+
+    rows = []
+    for subcat, grp in valid.groupby("unterkategorie"):
+        sig_tickers = sorted(
+            {str(t).strip().upper() for t in grp["ticker"].dropna() if str(t).strip()}
+        )
+        sig_count = len(sig_tickers)
+        total_count = int(wl_subcat_counts.get(subcat, 0))
+        if total_count <= 0:
+            total_count = sig_count
+        quota = (sig_count / total_count) * 100.0 if total_count > 0 else 0.0
+        rows.append({
+            "unterkategorie": subcat,
+            "signal_quota_percent": quota,
+            "signal_tickers": ", ".join(sig_tickers),
+            "total_tickers": total_count,
+        })
+
+    out = pd.DataFrame(rows)
+    if out.empty:
+        return out
+    return out.sort_values(by="signal_quota_percent", ascending=False).head(10)
+
+
 # --- DATEN LADEN & VORBEREITEN (Basis für Diagramm & Tabellen) ---
 try:
     response = supabase.table("signals").select("*").execute()
@@ -175,12 +223,14 @@ try:
 
     wl_sub_res = supabase.table("watchlist").select("ticker, unterkategorie").execute()
     subcat_map = {}
+    wl_subcat_counts = {}
     if wl_sub_res.data:
         for wrow in wl_sub_res.data:
             t_key = str(wrow.get("ticker") or "").strip().upper()
             u_val = str(wrow.get("unterkategorie") or "").strip()
             if t_key and u_val:
                 subcat_map[t_key] = u_val
+                wl_subcat_counts[u_val] = wl_subcat_counts.get(u_val, 0) + 1
 
     if not df.empty:
         df = df.drop_duplicates(
@@ -247,11 +297,11 @@ try:
         ) * 100
         df["EMA20_Dist_%"] = df["ticker"].map(ema_stats)
 
-        # --- IRMA SEKTOR FILTER & MODUS-AUSWAHL ---
+        # --- UNTERKATEGORIE FILTER & MODUS-AUSWAHL ---
         col_filter1, col_filter2, _ = st.columns([2, 2, 2])
         with col_filter1:
             signal_choice = st.selectbox(
-                "🎯 Filter für Irma Sektor-Analyse:",
+                "🎯 Filter für Unterkategorie-Analyse:",
                 options=["ALL", "ELITE", "ELITE_EMA", "KAUF", "KAUF_EMA"],
                 format_func=lambda x: {
                     "ALL": "Alle Signale",
@@ -264,7 +314,7 @@ try:
 
         with col_filter2:
             sector_view_mode = st.selectbox(
-                "🏛️ Sektor-Ansicht:",
+                "🧩 Unterkategorie-Ansicht:",
                 options=[
                     "🎯 Chancen-Score (Seit Signal)",
                     "📊 Prozentuale Signal-Quote (Alt)",
@@ -290,39 +340,42 @@ try:
                 & (df_filtered["EMA20_Dist_%"] >= 0)
             ]
 
-        # Basis-Quoten von Irma holen
-        sector_base = irma.get_top_sector_quotas(signal_filter=signal_choice)
+        # Basis-Quoten pro Unterkategorie berechnen
+        subcat_base = calc_subcat_quotas(df_filtered, wl_subcat_counts)
 
         if "Chancen-Score" in sector_view_mode:
             st.markdown(
-                f"### 🎯 Irma: Top 10 Sektoren nach Chancen-Score ({signal_choice})"
+                f"### 🎯 Top 10 Unterkategorien nach Chancen-Score ({signal_choice})"
             )
 
-            if not sector_base.empty and not df_filtered.empty:
+            if not subcat_base.empty and not df_filtered.empty:
                 valid_perf = df_filtered.dropna(
-                    subset=["Performance (%)", "sector"]
+                    subset=["Performance (%)", "unterkategorie"]
                 )
-                valid_perf = valid_perf[valid_perf["sector"] != ""]
+                valid_perf = valid_perf[
+                    (valid_perf["unterkategorie"] != "")
+                    & (valid_perf["unterkategorie"] != "—")
+                ]
 
                 perf_agg = (
-                    valid_perf.groupby("sector")["Performance (%)"]
+                    valid_perf.groupby("unterkategorie")["Performance (%)"]
                     .mean()
                     .reset_index()
                     .rename(columns={"Performance (%)": "avg_perf_since_signal"})
                 )
 
                 df_valid = pd.merge(
-                    sector_base, perf_agg, on="sector", how="inner"
+                    subcat_base, perf_agg, on="unterkategorie", how="inner"
                 )
 
-                valid_sectors = set(df_valid["sector"])
-                ignored_sectors = [
-                    s for s in sector_base["sector"] if s not in valid_sectors
+                valid_subcats = set(df_valid["unterkategorie"])
+                ignored_subcats = [
+                    s for s in subcat_base["unterkategorie"] if s not in valid_subcats
                 ]
 
-                if ignored_sectors:
+                if ignored_subcats:
                     st.warning(
-                        f"⚠️ Ignorierte Sektoren (keine validen Kurs-/Entry-Daten): **{', '.join(ignored_sectors)}**"
+                        f"⚠️ Ignorierte Unterkategorien (keine validen Kurs-/Entry-Daten): **{', '.join(ignored_subcats)}**"
                     )
 
                 def calc_score(row):
@@ -357,10 +410,12 @@ try:
                                 axis=alt.Axis(format=".1f"),
                             ),
                             y=alt.Y(
-                                "sector:N", sort="-x", title="Sektor"
+                                "unterkategorie:N",
+                                sort="-x",
+                                title="Unterkategorie",
                             ),
                             tooltip=[
-                                "sector",
+                                "unterkategorie",
                                 alt.Tooltip(
                                     "opportunity_score:Q",
                                     format=".1f",
@@ -385,17 +440,17 @@ try:
                     )
                     st.altair_chart(chart, use_container_width=True)
                 else:
-                    st.info("Keine validen Sektordaten für den Chancen-Score.")
+                    st.info("Keine validen Unterkategorie-Daten für den Chancen-Score.")
             else:
                 st.info("Keine Daten für diesen Filter vorhanden.")
 
         else:
             st.markdown(
-                f"### 🏆 Irma: Top 10 Sektoren nach Signal-Quote ({signal_choice})"
+                f"### 🏆 Top 10 Unterkategorien nach Signal-Quote ({signal_choice})"
             )
-            if not sector_base.empty:
+            if not subcat_base.empty:
                 chart = (
-                    alt.Chart(sector_base)
+                    alt.Chart(subcat_base)
                     .mark_bar(color="#10b981")
                     .encode(
                         x=alt.X(
@@ -404,15 +459,15 @@ try:
                             axis=alt.Axis(format=".1f"),
                         ),
                         y=alt.Y(
-                            "sector:N",
+                            "unterkategorie:N",
                             sort="-x",
-                            title="Sektor",
+                            title="Unterkategorie",
                             axis=alt.Axis(
-                                values=sector_base["sector"].tolist()
+                                values=subcat_base["unterkategorie"].tolist()
                             ),
                         ),
                         tooltip=[
-                            "sector",
+                            "unterkategorie",
                             alt.Tooltip(
                                 "signal_quota_percent:Q",
                                 format=".1f",
@@ -423,7 +478,7 @@ try:
                             ),
                             alt.Tooltip(
                                 "total_tickers:Q",
-                                title="Gesamt Ticker im Sektor",
+                                title="Gesamt Ticker in Unterkategorie",
                             ),
                         ],
                     )
@@ -432,7 +487,7 @@ try:
                 st.altair_chart(chart, use_container_width=True)
             else:
                 st.info(
-                    "Irma konnte für diese Filterkombination keine Sektor-Daten berechnen."
+                    "Für diese Filterkombination konnten keine Unterkategorie-Daten berechnet werden."
                 )
 
         st.markdown("---")
