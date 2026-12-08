@@ -57,6 +57,8 @@ def is_growth_tech(sector_raw: str, info: dict) -> bool:
             "interactive media",
             "cloud",
             "ai",
+            "real estate services",
+            "information services",
         ]
     )
 
@@ -73,7 +75,16 @@ def infer_subcategory(info: dict, fallback_sektor: str = "Standard") -> str:
         ("Halbleiter", ["semiconductor", "memory", "chip", "wafer"]),
         (
             "Software & Cloud",
-            ["software", "cloud", "saas", "fintech", "cybersecurity", "data"],
+            [
+                "software",
+                "cloud",
+                "saas",
+                "fintech",
+                "cybersecurity",
+                "data",
+                "real estate services",
+                "information services",
+            ],
         ),
         (
             "Internet & Medien",
@@ -204,14 +215,22 @@ def get_sector_factor(sector_raw: str, info: dict = None) -> float:
         for k in ["cruise", "resorts", "hotels", "leisure", "travel", "airline"]
     ):
         return 1.08
-    if any(k in combined for k in ["household", "personal products", "consumer defensive"]):
+    if any(
+        k in combined
+        for k in ["household", "personal products", "consumer defensive"]
+    ):
         return 1.08
-    if any(k in combined for k in ["apparel retail", "specialty retail", "department stores"]):
+    if any(
+        k in combined
+        for k in ["apparel retail", "specialty retail", "department stores"]
+    ):
         return 0.78
     if is_growth_tech(sector_raw, info or {}):
         return 1.25
-    if any(k in combined for k in ["gold", "silver", "mining", "precious"]):
-        return 0.95
+    if any(k in combined for k in ["gold", "silver", "precious"]):
+        return 1.18
+    if any(k in combined for k in ["mining", "copper", "lithium"]):
+        return 1.02
     if any(
         k in combined
         for k in [
@@ -319,10 +338,19 @@ def calc_investing_style_fv(
     i_txt = str((info or {}).get("industry") or "").lower()
     combined = f"{s_txt} {i_txt}"
     is_shipping = any(k in combined for k in ["shipping", "marine", "freight"])
-    is_retail_apparel = any(
-        k in combined
-        for k in ["apparel retail", "specialty retail", "department stores", "retail"]
-    ) and not growth_tech
+    is_precious_metal = any(k in combined for k in ["gold", "silver", "precious"])
+    is_retail_apparel = (
+        any(
+            k in combined
+            for k in [
+                "apparel retail",
+                "specialty retail",
+                "department stores",
+                "retail",
+            ]
+        )
+        and not growth_tech
+    )
 
     t_eps = clean_float(info.get("trailingEps"), 0.0) * fx_rate
     f_eps = clean_float(info.get("forwardEps"), 0.0) * fx_rate
@@ -351,7 +379,9 @@ def calc_investing_style_fv(
             models.append(f_eps * bank_pe)
         if book_val > 0:
             models.append(book_val * 0.88)
-        valid_models = [m for m in models if (preis * 0.5) <= m <= (preis * 1.35)]
+        valid_models = [
+            m for m in models if (preis * 0.5) <= m <= (preis * 1.35)
+        ]
         if not valid_models:
             return preis
         return max(preis * 0.65, min(statistics.mean(valid_models), preis * 1.20))
@@ -361,19 +391,24 @@ def calc_investing_style_fv(
     # 1. KGV-Multiples
     eps_blend = 0.0
     if t_eps > 0 and f_eps > 0:
-        eps_blend = (t_eps * 0.45) + (f_eps * 0.55)
+        w_fwd = 0.75 if is_precious_metal else 0.55
+        eps_blend = (t_eps * (1.0 - w_fwd)) + (f_eps * w_fwd)
     elif f_eps > 0:
         eps_blend = f_eps
     elif t_eps > 0:
         eps_blend = t_eps
 
     max_pe = 38.0 if growth_tech else (21.0 if is_retail_apparel else 27.0)
-    fair_pe = max(7.5, min((17.5 + wachstum_pct * 0.75) * sector_factor, max_pe))
+    fair_pe = max(
+        7.5, min((17.5 + wachstum_pct * 0.75) * sector_factor, max_pe)
+    )
     if eps_blend > 0:
         models.append(eps_blend * fair_pe)
 
     # 2. EBITDA-Multiples (EV/EBITDA)
-    max_ev_ebitda = 24.0 if growth_tech else (12.5 if is_retail_apparel else 17.5)
+    max_ev_ebitda = (
+        24.0 if growth_tech else (12.5 if is_retail_apparel else 17.5)
+    )
     fair_ev_ebitda = max(5.5, min(13.5 * sector_factor, max_ev_ebitda))
     if ebitda > 0 and shares > 0:
         eq_ebitda = (ebitda * fair_ev_ebitda) + net_cash
@@ -389,7 +424,7 @@ def calc_investing_style_fv(
             models.append(eq_ebit / shares)
 
     # 4. Umsatz-Multiples (EV/Revenue)
-    max_ev_rev = 7.5 if growth_tech else 3.6
+    max_ev_rev = 7.5 if growth_tech else (4.2 if is_precious_metal else 3.6)
     fair_ev_rev = max(0.6, min(2.7 * sector_factor, max_ev_rev))
     if total_rev > 0 and shares > 0:
         eq_rev = (total_rev * fair_ev_rev) + net_cash
@@ -400,7 +435,7 @@ def calc_investing_style_fv(
     rev_per_share = (
         (total_rev / shares) if (total_rev > 0 and shares > 0) else 0.0
     )
-    max_ps = 6.5 if growth_tech else 3.2
+    max_ps = 6.5 if growth_tech else (3.8 if is_precious_metal else 3.2)
     fair_ps = max(0.5, min(2.4 * sector_factor, max_ps))
     if rev_per_share > 0:
         models.append(rev_per_share * fair_ps)
@@ -418,7 +453,10 @@ def calc_investing_style_fv(
             if growth_tech
             else (0.105 if sector_factor < 0.75 else 0.090)
         )
-        g_stage1 = max(0.04, min(wachstum_pct / 100.0, 0.18 if growth_tech else 0.12))
+        g_stage1 = max(
+            0.05 if is_precious_metal else 0.04,
+            min(wachstum_pct / 100.0, 0.18 if growth_tech else 0.14),
+        )
         g_terminal = 0.032 if growth_tech else 0.025
 
         def project_fcf(years: int):
@@ -462,7 +500,7 @@ def calc_investing_style_fv(
             tv10_rev = max(0.0, (rev_10 * fair_ev_rev) + net_cash_ps)
             models.append(pv10 + tv10_rev / ((1.0 + wacc) ** 10))
 
-    upper_mult = 2.2 if growth_tech else (1.35 if is_shipping else 1.85)
+    upper_mult = 2.2 if growth_tech else (1.35 if is_shipping else 1.90)
     valid_models = [
         m for m in models if (preis * 0.45) <= m <= (preis * upper_mult)
     ]
@@ -697,6 +735,8 @@ def fritz_run_daily_prep():
     if processed_results:
         for sample in processed_results:
             if sample["ticker"] in (
+                "NEM.DE",
+                "CSGP",
                 "CL",
                 "DBK.DE",
                 "ROST",
@@ -704,8 +744,6 @@ def fritz_run_daily_prep():
                 "RCL",
                 "COO",
                 "CDE",
-                "DAC",
-                "AF.PA",
             ):
                 print("Check:", sample)
 
