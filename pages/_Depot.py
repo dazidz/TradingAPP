@@ -69,7 +69,7 @@ def infer_country(ticker: str, row_country=None, wl_country=None) -> str:
 
 
 # ==========================================
-# TAB 1: DIE AKTIVEN DEPOTS (MIT FAIR VALUE, SEKTOR- & LÄNDER-DIAGRAMM)
+# TAB 1: DIE AKTIVEN DEPOTS (MIT FAIR VALUE, UNTERKATEGORIE- & LÄNDER-DIAGRAMM)
 # ==========================================
 with tab_depot:
     st.subheader("Aktive, offene Positionen & Live-Marktwerte")
@@ -84,9 +84,10 @@ with tab_depot:
     target_table = depot_tables[selected_depot_ui]
 
     try:
-        # Watchlist laden (für Namen, Sektoren und optional Land)
+        # Watchlist laden (für Namen, Sektoren, Unterkategorien und optional Land)
         ticker_to_name = {}
         ticker_to_sector = {}
+        ticker_to_subcat = {}
         ticker_to_country = {}
         try:
             wl_res = supabase.table("watchlist").select("*").execute()
@@ -95,18 +96,33 @@ with tab_depot:
                 t_key = item.get("ticker")
                 if not t_key:
                     continue
-                ticker_to_name[t_key] = item.get("company_name") or item.get("name") or t_key
-                s = item.get("sector") or item.get("sektor") or item.get("strategy_kategorie") or "Unbekannt"
-                ticker_to_sector[t_key] = s
+                t_norm = str(t_key).strip().upper()
+                ticker_to_name[t_norm] = (
+                    item.get("company_name") or item.get("name") or t_norm
+                )
+                s = (
+                    item.get("sector")
+                    or item.get("sektor")
+                    or item.get("strategy_kategorie")
+                    or "Unbekannt"
+                )
+                ticker_to_sector[t_norm] = s
+                u = item.get("unterkategorie") or item.get("sub_kategorie")
+                if u and pd.notna(u) and str(u).strip():
+                    ticker_to_subcat[t_norm] = str(u).strip()
                 c = item.get("country") or item.get("land")
                 if c and pd.notna(c):
-                    ticker_to_country[t_key] = str(c).strip()
+                    ticker_to_country[t_norm] = str(c).strip()
         except Exception:
             pass
 
         # Fair Value Cache laden
         try:
-            fv_res = supabase.table("fair_value_cache").select("ticker, fair_value, potential_pct, status").execute()
+            fv_res = (
+                supabase.table("fair_value_cache")
+                .select("ticker, fair_value, potential_pct, status")
+                .execute()
+            )
             df_fv = pd.DataFrame(fv_res.data) if fv_res.data else pd.DataFrame()
             if not df_fv.empty:
                 df_fv.columns = [str(c).lower() for c in df_fv.columns]
@@ -132,7 +148,11 @@ with tab_depot:
                                 series = df_hist["Close"].dropna()
                             else:
                                 series = df_hist["Close"][t].dropna()
-                            val = float(series.iloc[-1]) if not series.empty else None
+                            val = (
+                                float(series.iloc[-1])
+                                if not series.empty
+                                else None
+                            )
                             if val is not None and pd.notna(val) and val > 0:
                                 live_prices[t] = val
                         except Exception:
@@ -147,21 +167,32 @@ with tab_depot:
 
             for _, row in df_pos.iterrows():
                 ticker = row["ticker"]
+                t_norm = str(ticker).strip().upper()
                 db_unternehmen = row.get("unternehmen", None)
                 if not db_unternehmen or pd.isna(db_unternehmen):
-                    company_name = ticker_to_name.get(ticker, ticker)
+                    company_name = ticker_to_name.get(t_norm, ticker)
                 else:
                     company_name = db_unternehmen
 
                 sector = (
                     row.get("sector")
                     or row.get("sektor")
-                    or ticker_to_sector.get(ticker, "Unbekannt")
+                    or ticker_to_sector.get(t_norm, "Unbekannt")
+                )
+                raw_subcat = (
+                    row.get("unterkategorie")
+                    or row.get("sub_kategorie")
+                    or ticker_to_subcat.get(t_norm)
+                )
+                subcat = (
+                    str(raw_subcat).strip()
+                    if raw_subcat and pd.notna(raw_subcat) and str(raw_subcat).strip()
+                    else (sector if sector and sector != "Unbekannt" else "Unbekannt")
                 )
                 country = infer_country(
                     ticker,
                     row_country=row.get("country") or row.get("land"),
-                    wl_country=ticker_to_country.get(ticker),
+                    wl_country=ticker_to_country.get(t_norm),
                 )
 
                 shares = float(row["anzahl"])
@@ -200,6 +231,7 @@ with tab_depot:
                     "Unternehmen": company_name,
                     "Ticker": ticker,
                     "Sektor": sector,
+                    "Unterkategorie": subcat,
                     "Land": country,
                     "Datum Einstieg": row.get("datum_einstieg", "N/A"),
                     "Anzahl": shares,
@@ -212,7 +244,9 @@ with tab_depot:
 
             total_pnl = total_value - total_invested
             total_pnl_pct = (
-                (total_pnl / total_invested) * 100 if total_invested > 0 else 0.0
+                (total_pnl / total_invested) * 100
+                if total_invested > 0
+                else 0.0
             )
 
             if fallback_tickers:
@@ -226,39 +260,51 @@ with tab_depot:
             m1.metric("Gesamtwert Depot", f"{total_value:,.2f} €")
             m2.metric("Gesamtes Invest", f"{total_invested:,.2f} €")
             m3.metric(
-                "Gesamt-Performance", f"{total_pnl:+.2f} €", f"{total_pnl_pct:+.2f}%"
+                "Gesamt-Performance",
+                f"{total_pnl:+.2f} €",
+                f"{total_pnl_pct:+.2f}%",
             )
 
             st.divider()
 
             df_display = pd.DataFrame(portfolio_data)
 
-            # Sektor- & Länderverteilung als zwei Donut-Charts nebeneinander
+            # Unterkategorien- & Länderverteilung als zwei Donut-Charts nebeneinander
             if not df_display.empty and "Gesamtwert (€)" in df_display.columns:
                 col_sec, col_cnt = st.columns(2)
 
                 with col_sec:
-                    st.markdown("#### 🥧 Sektorenverteilung (nach Gesamtwert)")
-                    sector_df = (
-                        df_display.groupby("Sektor", as_index=False)["Gesamtwert (€)"]
+                    st.markdown(
+                        "#### 🥧 Unterkategorienverteilung (nach Gesamtwert)"
+                    )
+                    subcat_df = (
+                        df_display.groupby("Unterkategorie", as_index=False)[
+                            "Gesamtwert (€)"
+                        ]
                         .sum()
                         .sort_values("Gesamtwert (€)", ascending=False)
                     )
                     fig_sec = px.pie(
-                        sector_df,
-                        names="Sektor",
+                        subcat_df,
+                        names="Unterkategorie",
                         values="Gesamtwert (€)",
                         hole=0.4,
                         color_discrete_sequence=px.colors.qualitative.Prism,
                     )
-                    fig_sec.update_traces(textposition="inside", textinfo="percent+label")
-                    fig_sec.update_layout(margin=dict(t=10, b=10, l=10, r=10), height=310)
+                    fig_sec.update_traces(
+                        textposition="inside", textinfo="percent+label"
+                    )
+                    fig_sec.update_layout(
+                        margin=dict(t=10, b=10, l=10, r=10), height=310
+                    )
                     st.plotly_chart(fig_sec, use_container_width=True)
 
                 with col_cnt:
                     st.markdown("#### 🌍 Länderverteilung (nach Gesamtwert)")
                     country_df = (
-                        df_display.groupby("Land", as_index=False)["Gesamtwert (€)"]
+                        df_display.groupby("Land", as_index=False)[
+                            "Gesamtwert (€)"
+                        ]
                         .sum()
                         .sort_values("Gesamtwert (€)", ascending=False)
                     )
@@ -269,8 +315,12 @@ with tab_depot:
                         hole=0.4,
                         color_discrete_sequence=px.colors.qualitative.Set2,
                     )
-                    fig_cnt.update_traces(textposition="inside", textinfo="percent+label")
-                    fig_cnt.update_layout(margin=dict(t=10, b=10, l=10, r=10), height=310)
+                    fig_cnt.update_traces(
+                        textposition="inside", textinfo="percent+label"
+                    )
+                    fig_cnt.update_layout(
+                        margin=dict(t=10, b=10, l=10, r=10), height=310
+                    )
                     st.plotly_chart(fig_cnt, use_container_width=True)
 
             st.divider()
@@ -287,21 +337,35 @@ with tab_depot:
             st.dataframe(
                 df_display.drop(columns=["ID"], errors="ignore"),
                 column_config={
-                    "Kaufpreis (€)": st.column_config.NumberColumn(format="%.2f €"),
-                    "Live-Kurs (€)": st.column_config.NumberColumn(format="%.2f €"),
+                    "Kaufpreis (€)": st.column_config.NumberColumn(
+                        format="%.2f €"
+                    ),
+                    "Live-Kurs (€)": st.column_config.NumberColumn(
+                        format="%.2f €"
+                    ),
                     "Kursbasis": st.column_config.TextColumn("Kursbasis"),
-                    "Gesamtwert (€)": st.column_config.NumberColumn(format="%.2f €"),
-                    "Performance (%)": st.column_config.NumberColumn(format="%.2f%%"),
+                    "Gesamtwert (€)": st.column_config.NumberColumn(
+                        format="%.2f €"
+                    ),
+                    "Performance (%)": st.column_config.NumberColumn(
+                        format="%.2f%%"
+                    ),
                     "Anzahl": st.column_config.NumberColumn(format="%.4f"),
-                    "fair_value": st.column_config.NumberColumn("Fair Value", format="%.2f €"),
-                    "potential_pct": st.column_config.NumberColumn("Potenzial", format="%.1f %%"),
+                    "fair_value": st.column_config.NumberColumn(
+                        "Fair Value", format="%.2f €"
+                    ),
+                    "potential_pct": st.column_config.NumberColumn(
+                        "Potenzial", format="%.1f %%"
+                    ),
                     "status": st.column_config.TextColumn("Bewertung"),
                 },
                 use_container_width=True,
             )
 
         else:
-            st.info(f"Keine offenen Positionen im `{selected_depot_ui}` vorhanden.")
+            st.info(
+                f"Keine offenen Positionen im `{selected_depot_ui}` vorhanden."
+            )
 
     except Exception as e:
         st.error(f"Fehler beim Laden von `{target_table}`: {e}")
@@ -324,7 +388,9 @@ with tab_journal:
 
             try:
                 wl_res = (
-                    supabase.table("watchlist").select("ticker, company_name").execute()
+                    supabase.table("watchlist")
+                    .select("ticker, company_name")
+                    .execute()
                 )
                 j_ticker_to_name = (
                     {
@@ -352,7 +418,9 @@ with tab_journal:
             )
 
             if selected_journal_filter != "Alle Mandate":
-                df_j_filtered = df_j[df_j["signaltype"] == selected_journal_filter]
+                df_j_filtered = df_j[
+                    df_j["signaltype"] == selected_journal_filter
+                ]
             else:
                 df_j_filtered = df_j
 
@@ -365,7 +433,9 @@ with tab_journal:
                 winning_trades = len(df_j_filtered[df_j_filtered["g_v"] > 0])
                 losing_trades = len(df_j_filtered[df_j_filtered["g_v"] < 0])
                 win_rate = (
-                    (winning_trades / total_trades) * 100 if total_trades > 0 else 0
+                    (winning_trades / total_trades) * 100
+                    if total_trades > 0
+                    else 0
                 )
                 total_g_v = df_j_filtered["g_v"].sum()
                 avg_g_v = df_j_filtered["g_v"].mean()
@@ -425,7 +495,9 @@ with tab_journal:
                     "signaltype": "Mandat",
                     "einstieg_datum_zeit": "Einstieg",
                     "ausstieg_datum_zeit": "Ausstieg",
-                    "anzahl": st.column_config.NumberColumn("Anzahl", format="%.4f"),
+                    "anzahl": st.column_config.NumberColumn(
+                        "Anzahl", format="%.4f"
+                    ),
                     "einstiegskurs": st.column_config.NumberColumn(
                         "Einstiegskurs", format="%.2f €"
                     ),
@@ -469,7 +541,9 @@ with tab_new_trade:
 
         try:
             wl_res = (
-                supabase.table("watchlist").select("ticker, company_name").execute()
+                supabase.table("watchlist")
+                .select("ticker, company_name")
+                .execute()
             )
             watchlist_items = wl_res.data if wl_res.data else []
         except Exception:
@@ -494,7 +568,9 @@ with tab_new_trade:
                         options=list(ticker_options.keys()),
                     )
                     b_ticker = ticker_options[selected_display]["ticker"]
-                    b_company_name = ticker_options[selected_display]["company_name"]
+                    b_company_name = ticker_options[selected_display][
+                        "company_name"
+                    ]
                 else:
                     b_ticker = st.text_input(
                         "Ticker-Symbol (z.B. AAPL, GC=F)"
@@ -507,7 +583,11 @@ with tab_new_trade:
 
             with col_b2:
                 b_shares = st.number_input(
-                    "Anzahl", min_value=0.0001, value=1.0, format="%.4f", key="buy_shares"
+                    "Anzahl",
+                    min_value=0.0001,
+                    value=1.0,
+                    format="%.4f",
+                    key="buy_shares",
                 )
                 b_price = st.number_input(
                     "Kaufpreis pro Einheit (€)",
@@ -519,18 +599,24 @@ with tab_new_trade:
 
             col_d1, col_d2 = st.columns(2)
             with col_d1:
-                b_date = st.date_input("Einstiegsdatum", value="today", key="buy_date")
+                b_date = st.date_input(
+                    "Einstiegsdatum", value="today", key="buy_date"
+                )
             with col_d2:
                 b_time = st.time_input(
                     "Einstiegszeit", value=datetime.now().time(), key="buy_time"
                 )
 
-            submitted_buy = st.form_submit_button("Position in Depot aufnehmen")
+            submitted_buy = st.form_submit_button(
+                "Position in Depot aufnehmen"
+            )
 
             if submitted_buy:
                 if b_ticker:
                     try:
-                        b_timestamp = datetime.combine(b_date, b_time).isoformat()
+                        b_timestamp = datetime.combine(
+                            b_date, b_time
+                        ).isoformat()
                         target_tbl = depot_tables[b_depot]
                         initial_val = b_shares * b_price
 
@@ -611,7 +697,9 @@ with tab_new_trade:
                             format="%.4f",
                         )
                     with col_s2:
-                        s_date = st.date_input("Ausstiegsdatum", value="today")
+                        s_date = st.date_input(
+                            "Ausstiegsdatum", value="today"
+                        )
                         s_time = st.time_input(
                             "Ausstiegszeit", value=datetime.now().time()
                         )
@@ -628,22 +716,30 @@ with tab_new_trade:
                     )
 
                     if submitted_sell:
-                        s_timestamp = datetime.combine(s_date, s_time).isoformat()
+                        s_timestamp = datetime.combine(
+                            s_date, s_time
+                        ).isoformat()
                         buy_p = float(chosen_pos["buy_price"])
                         total_shares_owned = float(chosen_pos["anzahl"])
 
                         exit_gesamtwert = s_shares_to_sell * s_price
                         performance_pct = (
-                            ((s_price - buy_p) / buy_p) * 100 if buy_p > 0 else 0
+                            ((s_price - buy_p) / buy_p) * 100
+                            if buy_p > 0
+                            else 0
                         )
                         trade_g_v = (s_price - buy_p) * s_shares_to_sell
 
-                        position_unternehmen = chosen_pos.get("unternehmen", chosen_pos["ticker"])
+                        position_unternehmen = chosen_pos.get(
+                            "unternehmen", chosen_pos["ticker"]
+                        )
 
                         supabase.table("trade_journal").insert({
                             "ticker": chosen_pos["ticker"],
                             "unternehmen": position_unternehmen,
-                            "einstieg_datum_zeit": chosen_pos["datum_einstieg"],
+                            "einstieg_datum_zeit": chosen_pos[
+                                "datum_einstieg"
+                            ],
                             "ausstieg_datum_zeit": s_timestamp,
                             "anzahl": s_shares_to_sell,
                             "einstiegskurs": buy_p,
@@ -663,7 +759,9 @@ with tab_new_trade:
                                 f"Position für {position_unternehmen} ({chosen_pos['ticker']}) komplett geschlossen und ins Journal übertragen!"
                             )
                         else:
-                            remaining_shares = total_shares_owned - s_shares_to_sell
+                            remaining_shares = (
+                                total_shares_owned - s_shares_to_sell
+                            )
                             remaining_gesamtwert = remaining_shares * buy_p
 
                             supabase.table(sell_tbl).update({
@@ -676,7 +774,9 @@ with tab_new_trade:
 
                         st.rerun()
             else:
-                st.info(f"Keine offenen Positionen in `{sell_depot}` vorhanden.")
+                st.info(
+                    f"Keine offenen Positionen in `{sell_depot}` vorhanden."
+                )
 
         except Exception as e:
             st.error(f"Fehler beim Verarbeiten des Verkaufs: {e}")
