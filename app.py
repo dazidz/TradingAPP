@@ -440,16 +440,13 @@ def build_card_html(
     if ath_gap is not None and pd.notna(ath_gap):
         ath_html = f'<div class="t-sub"><span>GAP ATH (52W)</span><span>{ath_gap:+.1f}%</span></div>'
 
-    return f"""
-        <div class="t-card">
-            <div class="t-title"><span>{html_lib.escape(str(title))}</span>{link_html}</div>
-            <div class="t-metrics">
-                <span class="t-value">{value} {unit}</span>
-                {pct_html}
-            </div>
-            {ath_html}
-        </div>
-    """
+    return (
+        f'<div class="t-card">'
+        f'<div class="t-title"><span>{html_lib.escape(str(title))}</span>{link_html}</div>'
+        f'<div class="t-metrics"><span class="t-value">{value} {unit}</span>{pct_html}</div>'
+        f'{ath_html}'
+        f'</div>'
+    )
 
 
 def render_subcat_ath_bars(df_subcat: pd.DataFrame):
@@ -467,17 +464,13 @@ def render_subcat_ath_bars(df_subcat: pd.DataFrame):
         cnt = int(r["count"])
         width_pct = min(100.0, max(2.0, (abs(gap) / max_abs_gap) * 100.0))
         bars_html.append(
-            f"""
-            <div class="bar-row">
-                <div class="bar-meta">
-                    <span class="bar-label">{label}<span class="bar-cnt">[{cnt}]</span></span>
-                    <span class="bar-val">{gap:+.1f}%</span>
-                </div>
-                <div class="bar-track">
-                    <div class="bar-fill" style="width: {width_pct:.1f}%;"></div>
-                </div>
-            </div>
-            """
+            f'<div class="bar-row">'
+            f'<div class="bar-meta">'
+            f'<span class="bar-label">{label}<span class="bar-cnt">[{cnt}]</span></span>'
+            f'<span class="bar-val">{gap:+.1f}%</span>'
+            f'</div>'
+            f'<div class="bar-track"><div class="bar-fill" style="width: {width_pct:.1f}%;"></div></div>'
+            f'</div>'
         )
     bars_html.append("</div>")
     st.markdown("".join(bars_html), unsafe_allow_html=True)
