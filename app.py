@@ -1,131 +1,218 @@
 from datetime import date, datetime
 import hashlib
+import html as html_lib
 import os
 import time
-import altair as alt
 import pandas as pd
 import streamlit as st
 import yfinance as yf
 
-# Seiteneinstellungen
+# Seiteneinstellungen (ohne Blitz-Icon)
 st.set_page_config(
-    layout="wide", page_title="VisionDZ - Terminal", page_icon="⚡"
+    layout="wide", page_title="VisionDZ - Terminal", page_icon="▪"
 )
 
 REFRESH_INTERVAL_SEC = 3600  # 1 Stunde
 
-# --- GELB-AKZENTUIERTES TERMINAL STYLING ---
+# --- MINIMALISTISCHES, KANTIGES #FFFF00 TERMINAL STYLING ---
 st.markdown(
     """
     <style>
+    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Grotesk:wght@600;700&display=swap');
+
+    html, body, [class*="css"], .stApp {
+        font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif !important;
+        background-color: #090b0e !important;
+        color: #f0f6fc !important;
+    }
+
+    * {
+        border-radius: 0px !important;
+    }
+
     .block-container {
         padding-top: 3.2rem;
         padding-bottom: 2rem;
         padding-left: 1.5rem;
         padding-right: 1.5rem;
-        background-color: #0d1117;
+        background-color: #090b0e;
     }
+
+    /* Streamlit Container, Buttons, Inputs & Tabellen kantig machen */
+    [data-testid="stVerticalBlockBorderWrapper"],
+    [data-testid="stDataFrame"],
+    .stTextInput input,
     .stButton > button {
-        border: 1px solid #eab308;
-        color: #facc15;
-        background-color: rgba(234, 179, 8, 0.08);
+        border-radius: 0px !important;
+    }
+
+    [data-testid="stVerticalBlockBorderWrapper"] {
+        border: 1px solid #262b33 !important;
+        background-color: #0d1015 !important;
+    }
+
+    .stButton > button {
+        border: 1px solid #FFFF00 !important;
+        color: #FFFF00 !important;
+        background-color: #090b0e !important;
+        font-weight: 600 !important;
+        letter-spacing: 0.05em !important;
+        text-transform: uppercase !important;
+        font-size: 0.72rem !important;
     }
     .stButton > button:hover {
-        border-color: #facc15;
-        background-color: rgba(234, 179, 8, 0.18);
-        color: #fef08a;
+        background-color: #FFFF00 !important;
+        color: #090b0e !important;
     }
-    .section-header {
-        font-size: 0.8rem;
+
+    .terminal-header {
+        font-family: 'Space Grotesk', 'Inter', sans-serif !important;
+        font-size: 1.25rem;
         font-weight: 700;
-        color: #facc15;
+        color: #FFFF00;
+        letter-spacing: 0.14em;
+        text-transform: uppercase;
+        margin: 0;
+        line-height: 1.2;
+    }
+
+    .section-header {
+        font-family: 'Space Grotesk', 'Inter', sans-serif !important;
+        font-size: 0.78rem;
+        font-weight: 700;
+        color: #FFFF00;
+        text-transform: uppercase;
+        letter-spacing: 0.12em;
+        margin-top: 1.2rem;
+        margin-bottom: 0.5rem;
+        border-bottom: 1px solid #FFFF00;
+        padding-bottom: 4px;
+    }
+
+    .box-title {
+        font-family: 'Space Grotesk', 'Inter', sans-serif !important;
+        font-size: 0.74rem;
+        font-weight: 700;
+        color: #FFFF00;
         text-transform: uppercase;
         letter-spacing: 0.1em;
-        margin-top: 1.1rem;
-        margin-bottom: 0.45rem;
-        border-bottom: 1px solid rgba(234, 179, 8, 0.35);
-        padding-bottom: 4px;
+        margin-bottom: 10px;
+        border-bottom: 1px solid #262b33;
+        padding-bottom: 5px;
     }
-    .box-title {
-        font-size: 0.76rem;
-        font-weight: 700;
-        color: #facc15;
-        text-transform: uppercase;
-        letter-spacing: 0.08em;
-        margin-bottom: 8px;
-        border-bottom: 1px solid rgba(234, 179, 8, 0.25);
-        padding-bottom: 4px;
-    }
+
     .t-card {
-        background-color: #11161f;
+        background-color: #090b0e;
         border: 1px solid #21262d;
-        border-left: 3px solid #eab308;
-        border-radius: 5px;
+        border-left: 3px solid #FFFF00;
         padding: 6px 8px;
         margin-bottom: 6px;
     }
+
     .t-title {
-        font-size: 0.76rem;
+        font-size: 0.74rem;
         font-weight: 600;
         color: #f0f6fc;
         text-transform: uppercase;
-        letter-spacing: 0.04em;
+        letter-spacing: 0.05em;
         line-height: 1.2;
-        margin-bottom: 2px;
+        margin-bottom: 3px;
         display: flex;
         justify-content: space-between;
         align-items: center;
         gap: 6px;
     }
+
     .t-tv-link {
-        color: #facc15 !important;
+        color: #FFFF00 !important;
         text-decoration: none;
-        font-size: 0.66rem;
-        font-weight: 600;
-        text-transform: none;
+        font-size: 0.65rem;
+        font-weight: 700;
+        letter-spacing: 0.06em;
+        border: 1px solid #FFFF00;
+        padding: 0px 4px;
     }
     .t-tv-link:hover {
-        text-decoration: underline;
+        background-color: #FFFF00;
+        color: #090b0e !important;
     }
+
     .t-value {
-        font-size: 0.76rem;
-        font-weight: 500;
-        color: #e6edf3;
+        font-size: 0.78rem;
+        font-weight: 600;
+        color: #ffffff;
     }
+
     .t-sub {
-        font-size: 0.66rem;
-        color: #facc15;
+        font-size: 0.65rem;
+        color: #FFFF00;
         margin-top: 2px;
+        letter-spacing: 0.03em;
     }
+
     .t-pos {
         color: #3fb950;
-        font-weight: 600;
-        font-size: 0.68rem;
+        font-weight: 700;
+        font-size: 0.7rem;
     }
+
     .t-neg {
         color: #f85149;
-        font-weight: 600;
-        font-size: 0.68rem;
+        font-weight: 700;
+        font-size: 0.7rem;
     }
+
     .ampel-badge {
         display: inline-flex;
         align-items: center;
         gap: 6px;
-        padding: 3px 9px;
-        border-radius: 999px;
+        padding: 4px 10px;
         font-size: 0.7rem;
-        font-family: monospace;
         font-weight: 700;
+        letter-spacing: 0.06em;
+        text-transform: uppercase;
     }
+
     .ampel-green {
-        background-color: rgba(63, 185, 80, 0.14);
-        border: 1px solid rgba(63, 185, 80, 0.55);
+        background-color: rgba(63, 185, 80, 0.12);
+        border: 1px solid #3fb950;
         color: #3fb950;
     }
+
     .ampel-yellow {
-        background-color: rgba(234, 179, 8, 0.16);
-        border: 1px solid rgba(234, 179, 8, 0.65);
-        color: #facc15;
+        background-color: rgba(255, 255, 0, 0.10);
+        border: 1px solid #FFFF00;
+        color: #FFFF00;
+    }
+
+    /* Kantiges HTML/CSS Balkendiagramm für Unterkategorien ATH-Gap */
+    .bar-row {
+        margin-bottom: 8px;
+    }
+    .bar-meta {
+        display: flex;
+        justify-content: space-between;
+        font-size: 0.72rem;
+        margin-bottom: 3px;
+        color: #e6edf3;
+    }
+    .bar-label {
+        font-weight: 600;
+        letter-spacing: 0.02em;
+    }
+    .bar-val {
+        font-weight: 700;
+        color: #FFFF00;
+    }
+    .bar-track {
+        width: 100%;
+        height: 8px;
+        background-color: #161b22;
+        border: 1px solid #262b33;
+    }
+    .bar-fill {
+        height: 100%;
+        background-color: #FFFF00;
     }
     </style>
     """,
@@ -167,7 +254,6 @@ def check_password():
     if "password_correct" not in st.session_state:
         st.session_state.password_correct = False
 
-    # Session über Query-Param erhalten, damit kurze Abwesenheit / Reload nicht sofort ausloggt
     qp_auth = st.query_params.get("auth")
     if (
         not st.session_state.password_correct
@@ -181,7 +267,10 @@ def check_password():
 
     col1, col2, col3 = st.columns([1, 2, 1])
     with col2:
-        st.markdown("## 🔐 VisionDZ Login")
+        st.markdown(
+            "<div class='terminal-header' style='margin-bottom: 12px;'>VISIONDZ // LOGIN</div>",
+            unsafe_allow_html=True,
+        )
         input_pw = st.text_input(
             "Passwort:", type="password", key="login_password_input"
         )
@@ -214,16 +303,16 @@ def render_card(
     link_html = ""
     if tv_symbol:
         link_html = (
-            f'<a class="t-tv-link" href="{tv_url(tv_symbol)}" target="_blank">📈 TV</a>'
+            f'<a class="t-tv-link" href="{tv_url(tv_symbol)}" target="_blank">TV</a>'
         )
 
     ath_html = ""
     if ath_gap is not None and pd.notna(ath_gap):
-        ath_html = f'<div class="t-sub">Gap ATH: {ath_gap:+.1f}%</div>'
+        ath_html = f'<div class="t-sub">GAP ATH: {ath_gap:+.1f}%</div>'
 
     html = f"""
         <div class="t-card">
-            <div class="t-title"><span>{title}</span>{link_html}</div>
+            <div class="t-title"><span>{html_lib.escape(str(title))}</span>{link_html}</div>
             <div style="display: flex; justify-content: space-between; align-items: baseline;">
                 <span class="t-value">{value} {unit}</span>
                 {pct_html}
@@ -232,6 +321,37 @@ def render_card(
         </div>
     """
     st.markdown(html, unsafe_allow_html=True)
+
+
+def render_subcat_ath_bars(df_subcat: pd.DataFrame):
+    """Rendert ein reines, kantiges HTML/CSS-Balkendiagramm ohne Vega-Lite JS."""
+    if df_subcat.empty:
+        st.info("Keine Unterkategorie-ATH-Daten verfügbar.")
+        return
+
+    df_plot = df_subcat.head(12).copy()
+    max_abs_gap = max(float(df_plot["avg_ath_gap"].abs().max()), 1.0)
+
+    bars_html = []
+    for _, r in df_plot.iterrows():
+        label = html_lib.escape(str(r["unterkategorie"]))
+        gap = float(r["avg_ath_gap"])
+        cnt = int(r["count"])
+        width_pct = min(100.0, max(2.0, (abs(gap) / max_abs_gap) * 100.0))
+        bars_html.append(
+            f"""
+            <div class="bar-row">
+                <div class="bar-meta">
+                    <span class="bar-label">{label} <span style="color:#8b949e; font-weight:400;">({cnt})</span></span>
+                    <span class="bar-val">{gap:+.1f}%</span>
+                </div>
+                <div class="bar-track">
+                    <div class="bar-fill" style="width: {width_pct:.1f}%;"></div>
+                </div>
+            </div>
+            """
+        )
+    st.markdown("".join(bars_html), unsafe_allow_html=True)
 
 
 @st.cache_data(ttl=REFRESH_INTERVAL_SEC)
@@ -398,7 +518,6 @@ def get_watchlist_and_subcat_data(_cache_bust: int = 0):
         if not tickers:
             return empty_perf, empty_subcat
 
-        # Schneller Batch-Download für Tageschange & 1J-Hoch (als Fallback für ATH)
         daily_pct_map = {}
         last_price_map = {}
         high_1y_map = {}
@@ -557,31 +676,31 @@ if check_password():
         st.session_state["last_data_refresh_ts"]
     ).strftime("%H:%M:%S")
 
-    # Header mit Ampel (Grün / Gelb)
+    # Header ohne Blitz & ohne Rundungen
     col_head1, col_head2, col_head3 = st.columns([2.4, 1.3, 0.8])
     with col_head1:
         st.markdown(
-            "<h3 style='color: #facc15; margin: 0; font-family: monospace;'>⚡ V I S I O N D Z // TERMINAL</h3>",
+            "<div class='terminal-header'>VISIONDZ // TERMINAL</div>",
             unsafe_allow_html=True,
         )
     with col_head2:
         ampel_cls = "ampel-green" if is_fresh else "ampel-yellow"
         ampel_txt = (
-            f"🟢 GRÜN · Stand {last_dt_str}"
+            f"● GRÜN · STAND {last_dt_str}"
             if is_fresh
-            else f"🟡 GELB · Update {last_dt_str}"
+            else f"● GELB · UPDATE {last_dt_str}"
         )
         st.markdown(
-            f"<div style='text-align: right; margin-top: 4px;'><span class='ampel-badge {ampel_cls}'>{ampel_txt}</span></div>",
+            f"<div style='text-align: right; margin-top: 2px;'><span class='ampel-badge {ampel_cls}'>{ampel_txt}</span></div>",
             unsafe_allow_html=True,
         )
     with col_head3:
-        if st.button("🔄 Refresh", use_container_width=True):
+        if st.button("REFRESH", use_container_width=True):
             _run_refresh(force=True)
             st.rerun()
 
     st.markdown(
-        "<div style='height: 1px; background-color: rgba(234, 179, 8, 0.35); margin: 0.45rem 0 0.8rem 0;'></div>",
+        "<div style='height: 1px; background-color: #FFFF00; margin: 0.5rem 0 0.85rem 0;'></div>",
         unsafe_allow_html=True,
     )
 
@@ -632,30 +751,32 @@ if check_password():
 
             if upcoming_earnings:
                 st.markdown(
-                    '<div class="section-header">🚨 Earnings Warner (Swing Depot)</div>',
+                    '<div class="section-header">EARNINGS WARNER // SWING DEPOT</div>',
                     unsafe_allow_html=True,
                 )
                 for row in sorted(
                     upcoming_earnings, key=lambda x: x["Tage bis Earnings"]
                 ):
                     if row["Tage bis Earnings"] == 0:
-                        timing_text = "HEUTE!"
-                        badge_color = "#da3633"
+                        timing_text = "HEUTE"
+                        badge_bg = "#f85149"
+                        badge_fg = "#ffffff"
                     else:
                         timing_text = (
-                            "Morgen"
+                            "MORGEN"
                             if row["Tage bis Earnings"] == 1
-                            else "in 2 Tagen"
+                            else "IN 2 TAGEN"
                         )
-                        badge_color = "#eab308"
+                        badge_bg = "#FFFF00"
+                        badge_fg = "#090b0e"
 
                     st.markdown(
-                        f"""<div style="border-left: 3px solid {badge_color}; background-color: #11161f; border: 1px solid #21262d; border-radius: 6px; display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; padding: 8px 12px;">
+                        f"""<div style="border-left: 3px solid {badge_bg}; background-color: #0d1015; border-top: 1px solid #262b33; border-right: 1px solid #262b33; border-bottom: 1px solid #262b33; display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; padding: 8px 12px;">
                             <div>
-                                <span style="font-weight: 600; color: #f0f6fc; font-size: 0.85rem;">{row['Unternehmen']} ({row['Ticker']})</span><br>
+                                <span style="font-weight: 600; color: #f0f6fc; font-size: 0.85rem;">{html_lib.escape(str(row['Unternehmen']))} ({html_lib.escape(str(row['Ticker']))})</span><br>
                                 <span style="color: #8b949e; font-size: 0.7rem;">Quartalszahlen am <b>{row['Earnings Datum'].strftime('%d.%m.%Y')}</b></span>
                             </div>
-                            <div style="background-color: {badge_color}; color: #0d1117; padding: 2px 7px; border-radius: 3px; font-weight: bold; font-size: 0.65rem;">
+                            <div style="background-color: {badge_bg}; color: {badge_fg}; padding: 2px 8px; font-weight: 700; font-size: 0.65rem; letter-spacing: 0.06em;">
                                 {timing_text}
                             </div>
                         </div>""",
@@ -672,7 +793,7 @@ if check_password():
     with col_macro:
         with st.container(border=True):
             st.markdown(
-                '<div class="box-title">🌍 Makro, Rohstoffe & Crypto</div>',
+                '<div class="box-title">MAKRO, ROHSTOFFE & CRYPTO</div>',
                 unsafe_allow_html=True,
             )
             macro_data = get_macro_commodities(cache_bust)
@@ -689,61 +810,15 @@ if check_password():
     with col_subcat:
         with st.container(border=True):
             st.markdown(
-                '<div class="box-title">📉 Unterkategorien – Gap zum ATH (%)</div>',
+                '<div class="box-title">UNTERKATEGORIEN // GAP ZUM ATH (%)</div>',
                 unsafe_allow_html=True,
             )
-            if not df_subcat.empty:
-                chart_subcat = (
-                    alt.Chart(df_subcat.head(12))
-                    .mark_bar(cornerRadiusEnd=3)
-                    .encode(
-                        x=alt.X(
-                            "avg_ath_gap:Q",
-                            title="Ø Gap zum ATH (%)",
-                            axis=alt.Axis(format="+.1f"),
-                        ),
-                        y=alt.Y(
-                            "unterkategorie:N",
-                            sort="x",
-                            title=None,
-                            axis=alt.Axis(
-                                ticks=False, labels=True, labelLimit=170
-                            ),
-                        ),
-                        color=alt.condition(
-                            alt.datum.avg_ath_gap >= -10,
-                            alt.value("#facc15"),
-                            alt.value("#eab308"),
-                        ),
-                        tooltip=[
-                            alt.Tooltip(
-                                "unterkategorie:N", title="Unterkategorie"
-                            ),
-                            alt.Tooltip(
-                                "avg_ath_gap:Q",
-                                format="+.2f",
-                                title="Ø Gap ATH (%)",
-                            ),
-                            alt.Tooltip("count:Q", title="Anzahl Titel"),
-                        ],
-                    )
-                    .properties(height=360)
-                    .configure_view(strokeWidth=0)
-                    .configure_axis(
-                        gridColor="#21262d",
-                        domainColor="#30363d",
-                        labelColor="#c9d1d9",
-                        titleColor="#facc15",
-                    )
-                )
-                st.altair_chart(chart_subcat, use_container_width=True)
-            else:
-                st.info("Keine Unterkategorie-ATH-Daten verfügbar.")
+            render_subcat_ath_bars(df_subcat)
 
     with col_indices:
         with st.container(border=True):
             st.markdown(
-                '<div class="box-title">📊 Globale Märkte & Indizes</div>',
+                '<div class="box-title">GLOBALE MÄRKTE & INDIZES</div>',
                 unsafe_allow_html=True,
             )
             index_data = get_index_performance(cache_bust)
@@ -757,7 +832,7 @@ if check_password():
 
     # --- TOP GEWINNER & VERLIERER ---
     st.markdown(
-        '<div class="section-header">⚡ Top Performance Watchlist</div>',
+        '<div class="section-header">TOP PERFORMANCE WATCHLIST</div>',
         unsafe_allow_html=True,
     )
 
@@ -769,7 +844,7 @@ if check_password():
 
         conf = {
             "Chart": st.column_config.LinkColumn(
-                "TradingView", display_text="📈 Öffnen"
+                "TradingView", display_text="Öffnen"
             ),
             "Tageschange (%)": st.column_config.NumberColumn(
                 format="%.2f%%"
@@ -779,7 +854,7 @@ if check_password():
 
         with col_win:
             st.markdown(
-                "<span style='color: #facc15; font-weight: 700; font-size: 0.75rem;'>🟢 TOP GEWINNER</span>",
+                "<span style='color: #FFFF00; font-weight: 700; font-size: 0.75rem; letter-spacing: 0.06em;'>TOP GEWINNER</span>",
                 unsafe_allow_html=True,
             )
             st.dataframe(
@@ -790,7 +865,7 @@ if check_password():
             )
         with col_loss:
             st.markdown(
-                "<span style='color: #f85149; font-weight: 700; font-size: 0.75rem;'>🔴 TOP VERLIERER</span>",
+                "<span style='color: #f85149; font-weight: 700; font-size: 0.75rem; letter-spacing: 0.06em;'>TOP VERLIERER</span>",
                 unsafe_allow_html=True,
             )
             st.dataframe(
