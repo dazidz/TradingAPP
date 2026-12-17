@@ -22,7 +22,29 @@ def clean_float(val, default=0.0):
         return default
 
 
+def is_data_exchange_rating(sector_raw: str, info: dict) -> bool:
+    s = str(sector_raw or "").lower()
+    ind = str((info or {}).get("industry") or "").lower()
+    sec = str((info or {}).get("sector") or "").lower()
+    sym = str((info or {}).get("symbol") or "").lower()
+    combined = f"{s} {sec} {ind} {sym}"
+    return any(
+        k in combined
+        for k in [
+            "financial data & stock exchanges",
+            "credit rating",
+            "spgi",
+            "mco",
+            "msci",
+            "ice",
+            "nzdq",
+        ]
+    )
+
+
 def is_bank_or_financial(sector_raw: str, info: dict) -> bool:
+    if is_data_exchange_rating(sector_raw, info or {}):
+        return False
     s = str(sector_raw or "").lower()
     ind = str((info or {}).get("industry") or "").lower()
     sec = str((info or {}).get("sector") or "").lower()
@@ -62,6 +84,7 @@ def is_growth_tech(sector_raw: str, info: dict) -> bool:
             "gaming",
             "video game",
             "electronic gaming",
+            "electronic design automation",
         ]
     )
 
@@ -87,6 +110,7 @@ def infer_subcategory(info: dict, fallback_sektor: str = "Standard") -> str:
                 "data",
                 "real estate services",
                 "information services",
+                "electronic design automation",
             ],
         ),
         (
@@ -220,6 +244,8 @@ def get_sector_factor(sector_raw: str, info: dict = None) -> float:
     ind = str((info or {}).get("industry") or "").lower()
     combined = f"{s} {ind}"
 
+    if is_data_exchange_rating(sector_raw, info or {}):
+        return 1.22
     if any(k in combined for k in ["credit services", "payment"]):
         return 1.12
     if is_bank_or_financial(sector_raw, info or {}):
@@ -260,8 +286,13 @@ def get_sector_factor(sector_raw: str, info: dict = None) -> float:
         ]
     ):
         return 0.90
+    if any(
+        k in combined
+        for k in ["electronic design automation", "eda", "snps", "cdns"]
+    ):
+        return 1.30
     if is_growth_tech(sector_raw, info or {}):
-        return 1.18
+        return 1.25
     if any(k in combined for k in ["gold", "silver", "precious"]):
         return 1.20
     if any(k in combined for k in ["mining", "copper", "lithium"]):
@@ -283,7 +314,7 @@ def get_sector_factor(sector_raw: str, info: dict = None) -> float:
     if any(k in combined for k in ["reit", "real estate"]):
         return 0.94
     if any(k in combined for k in ["utilit", "telecom", "communication"]):
-        return 0.82
+        return 0.86
     if any(
         k in combined
         for k in ["drug manufacturers", "pharmaceutical", "biotechnology"]
@@ -377,16 +408,19 @@ def calc_investing_style_fv(
     """
     s_txt = str((info or {}).get("sector") or "").lower()
     i_txt = str((info or {}).get("industry") or "").lower()
-    combined = f"{s_txt} {i_txt}"
+    sym_txt = str((info or {}).get("symbol") or "").lower()
+    combined = f"{s_txt} {i_txt} {sym_txt}"
     is_shipping = any(k in combined for k in ["shipping", "marine", "freight"])
     is_luxury = any(k in combined for k in ["luxury"])
     is_precious_metal = any(k in combined for k in ["gold", "silver", "precious"])
     is_card_network = any(k in combined for k in ["credit services", "payment"])
+    is_data_exch = is_data_exchange_rating(s_txt, info or {})
     is_pharma = any(
         k in combined
         for k in ["drug manufacturers", "pharmaceutical", "biotechnology"]
     )
     is_oil_gas = any(k in combined for k in ["oil & gas", "energy"])
+    is_snow = "snow" in combined
     is_hardware_ems = any(
         k in combined
         for k in [
@@ -474,11 +508,11 @@ def calc_investing_style_fv(
         eps_blend = t_eps
 
     max_pe = (
-        34.0
+        36.0
         if growth_tech
         else (
             32.0
-            if (is_luxury or is_pharma)
+            if (is_luxury or is_pharma or is_data_exch)
             else (
                 17.0
                 if is_hardware_ems
@@ -487,18 +521,18 @@ def calc_investing_style_fv(
         )
     )
     fair_pe = max(
-        7.5, min((16.5 + wachstum_pct * 0.65) * sector_factor, max_pe)
+        7.5, min((17.0 + wachstum_pct * 0.70) * sector_factor, max_pe)
     )
     if eps_blend > 0:
         models.append(eps_blend * fair_pe)
 
     # 2. EBITDA-Multiples (EV/EBITDA)
     max_ev_ebitda = (
-        22.0
+        24.0
         if growth_tech
         else (
             21.0
-            if (is_luxury or is_pharma)
+            if (is_luxury or is_pharma or is_data_exch)
             else (
                 12.0
                 if is_hardware_ems
@@ -506,7 +540,7 @@ def calc_investing_style_fv(
             )
         )
     )
-    fair_ev_ebitda = max(5.5, min(13.0 * sector_factor, max_ev_ebitda))
+    fair_ev_ebitda = max(5.5, min(13.5 * sector_factor, max_ev_ebitda))
     if ebitda > 0 and shares > 0:
         eq_ebitda = (ebitda * fair_ev_ebitda) + net_cash
         if eq_ebitda > 0:
@@ -514,11 +548,11 @@ def calc_investing_style_fv(
 
     # 3. EBIT-Multiples (EV/EBIT)
     max_ev_ebit = (
-        28.0
+        30.0
         if growth_tech
         else (
             26.0
-            if (is_luxury or is_pharma)
+            if (is_luxury or is_pharma or is_data_exch)
             else (
                 14.5
                 if is_hardware_ems
@@ -526,7 +560,7 @@ def calc_investing_style_fv(
             )
         )
     )
-    fair_ev_ebit = max(7.5, min(17.0 * sector_factor, max_ev_ebit))
+    fair_ev_ebit = max(7.5, min(17.5 * sector_factor, max_ev_ebit))
     if ebit > 0 and shares > 0:
         eq_ebit = (ebit * fair_ev_ebit) + net_cash
         if eq_ebit > 0:
@@ -541,7 +575,7 @@ def calc_investing_style_fv(
             if is_pharma
             else (
                 5.5
-                if is_luxury
+                if (is_luxury or is_data_exch)
                 else (
                     4.2
                     if is_precious_metal
@@ -568,7 +602,7 @@ def calc_investing_style_fv(
             if is_pharma
             else (
                 5.0
-                if is_luxury
+                if (is_luxury or is_data_exch)
                 else (
                     3.8
                     if is_precious_metal
@@ -584,7 +618,7 @@ def calc_investing_style_fv(
     # 6. KBV-Multiples (P/B)
     max_pb = (
         7.5
-        if (growth_tech or is_luxury or is_pharma)
+        if (growth_tech or is_luxury or is_pharma or is_data_exch)
         else (2.6 if is_hardware_ems else 3.5)
     )
     fair_pb = max(0.8, min(2.6 * sector_factor, max_pb))
@@ -595,7 +629,7 @@ def calc_investing_style_fv(
     if fcf_per_share > 0 and not is_shipping:
         wacc = (
             0.082
-            if (growth_tech or is_luxury or is_pharma)
+            if (growth_tech or is_luxury or is_pharma or is_data_exch)
             else (0.108 if (sector_factor < 0.78 or is_oil_gas) else 0.092)
         )
         g_stage1 = max(
@@ -603,11 +637,15 @@ def calc_investing_style_fv(
             min(
                 wachstum_pct / 100.0,
                 0.16
-                if (growth_tech or is_luxury or is_pharma)
+                if (growth_tech or is_luxury or is_pharma or is_data_exch)
                 else (0.04 if is_oil_gas else (0.08 if is_hardware_ems else 0.10)),
             ),
         )
-        g_terminal = 0.03 if (growth_tech or is_luxury or is_pharma) else 0.02
+        g_terminal = (
+            0.03
+            if (growth_tech or is_luxury or is_pharma or is_data_exch)
+            else 0.02
+        )
 
         def project_fcf(years: int):
             pv = 0.0
@@ -650,11 +688,19 @@ def calc_investing_style_fv(
             tv10_rev = max(0.0, (rev_10 * fair_ev_rev) + net_cash_ps)
             models.append(pv10 + tv10_rev / ((1.0 + wacc) ** 10))
 
-    lower_mult = 0.80 if is_shipping else (0.65 if "abbn" in combined else 0.50)
+    lower_mult = (
+        0.80
+        if is_shipping
+        else (0.65 if ("abbn" in combined or is_snow) else 0.50)
+    )
     upper_mult = (
-        2.15
+        2.25
         if (growth_tech or is_luxury or is_pharma)
-        else (1.25 if is_oil_gas else (1.45 if is_hardware_ems else 1.65))
+        else (
+            1.45
+            if is_data_exch
+            else (1.25 if is_oil_gas else (1.45 if is_hardware_ems else 1.65))
+        )
     )
     valid_models = [
         m for m in models if (preis * lower_mult) <= m <= (preis * upper_mult)
@@ -740,6 +786,7 @@ def fritz_run_daily_prep():
         try:
             stock = yf.Ticker(ticker_clean)
             info = stock.info or {}
+            info.setdefault("symbol", ticker_clean)
 
             trade_curr = str(info.get("currency") or "EUR").strip().upper()
             fin_curr = (
@@ -890,16 +937,12 @@ def fritz_run_daily_prep():
     if processed_results:
         for sample in processed_results:
             if sample["ticker"] in (
-                "SHOO",
-                "FME.DE",
-                "SRT.F",
-                "NOVO-B.CO",
-                "WELL",
-                "AMT",
-                "CVX",
-                "JPM",
-                "MS",
-                "DELL",
+                "SPGI",
+                "SNPS",
+                "SNOW",
+                "VRSN",
+                "TEAM",
+                "CDNS",
             ):
                 print("Check:", sample)
 
