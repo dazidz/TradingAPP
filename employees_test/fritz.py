@@ -38,12 +38,27 @@ def is_data_exchange_rating(sector_raw: str, info: dict) -> bool:
             "msci",
             "ice",
             "nzdq",
+            "wolters",
+            "wkl",
         ]
     )
 
 
+def is_insurance(sector_raw: str, info: dict) -> bool:
+    s = str(sector_raw or "").lower()
+    ind = str((info or {}).get("industry") or "").lower()
+    sec = str((info or {}).get("sector") or "").lower()
+    sym = str((info or {}).get("symbol") or "").lower()
+    combined = f"{s} {sec} {ind} {sym}"
+    return any(
+        k in combined for k in ["insurance", "reinsurance", "muv2", "alvq"]
+    )
+
+
 def is_bank_or_financial(sector_raw: str, info: dict) -> bool:
-    if is_data_exchange_rating(sector_raw, info or {}):
+    if is_data_exchange_rating(sector_raw, info or {}) or is_insurance(
+        sector_raw, info or {}
+    ):
         return False
     s = str(sector_raw or "").lower()
     ind = str((info or {}).get("industry") or "").lower()
@@ -54,7 +69,6 @@ def is_bank_or_financial(sector_raw: str, info: dict) -> bool:
         for k in [
             "bank",
             "financial",
-            "insurance",
             "credit",
             "capital markets",
             "asset management",
@@ -75,6 +89,7 @@ def is_utility_or_ipp(sector_raw: str, info: dict) -> bool:
             "independent power",
             "electric utilities",
             "nrg",
+            "rwe",
         ]
     )
 
@@ -178,7 +193,7 @@ def infer_subcategory(info: dict, fallback_sektor: str = "Standard") -> str:
                 "financial",
             ],
         ),
-        ("Versicherungen", ["insurance"]),
+        ("Versicherungen", ["insurance", "reinsurance"]),
         ("Schifffahrt", ["marine shipping", "shipping", "freight"]),
         (
             "Reisen & Freizeit",
@@ -262,24 +277,26 @@ def get_sector_factor(sector_raw: str, info: dict = None) -> float:
     combined = f"{s} {ind}"
 
     if is_data_exchange_rating(sector_raw, info or {}):
-        return 1.22
+        return 1.24
+    if is_insurance(sector_raw, info or {}):
+        return 0.96
     if any(k in combined for k in ["credit services", "payment"]):
         return 1.12
     if is_bank_or_financial(sector_raw, info or {}):
-        return 0.72
+        return 0.78
     if is_utility_or_ipp(sector_raw, info or {}):
-        return 0.76
+        return 0.98
     if any(k in combined for k in ["shipping", "marine", "freight"]):
         return 0.85
     if any(k in combined for k in ["luxury"]):
-        return 1.28
+        return 1.24
     if any(
         k in combined
         for k in ["cruise", "resorts", "hotels", "leisure", "travel", "airline"]
     ):
-        return 0.92
+        return 0.96
     if any(k in combined for k in ["entertainment", "media", "broadcasting"]):
-        return 0.85
+        return 0.92
     if any(
         k in combined
         for k in ["household", "personal products", "consumer defensive"]
@@ -292,9 +309,10 @@ def get_sector_factor(sector_raw: str, info: dict = None) -> float:
             "specialty retail",
             "department stores",
             "footwear",
+            "auto parts",
         ]
     ):
-        return 0.76
+        return 0.88
     if any(
         k in combined
         for k in [
@@ -304,44 +322,45 @@ def get_sector_factor(sector_raw: str, info: dict = None) -> float:
             "networking",
         ]
     ):
-        return 0.98
+        return 1.02
     if any(
         k in combined
         for k in ["electronic design automation", "eda", "snps", "cdns"]
     ):
         return 1.30
     if is_growth_tech(sector_raw, info or {}):
-        return 1.28
+        return 1.26
     if any(k in combined for k in ["gold", "silver", "precious"]):
         return 1.20
-    if any(k in combined for k in ["mining", "copper", "lithium"]):
-        return 1.04
+    if any(k in combined for k in ["mining", "copper", "lithium", "steel"]):
+        return 0.95
     if any(k in combined for k in ["oil & gas", "energy"]):
-        return 0.68
+        return 0.82
     if any(
         k in combined
         for k in [
             "auto",
             "cyclical",
-            "steel",
             "material",
             "industrial",
             "electrical",
+            "aerospace",
+            "waste",
         ]
     ):
-        return 0.88
-    if any(k in combined for k in ["reit", "real estate"]):
         return 0.94
-    if any(k in combined for k in ["telecom", "communication"]):
-        return 0.86
+    if any(k in combined for k in ["reit", "real estate"]):
+        return 0.84
+    if any(k in combined for k in ["telecom", "communication", "cable"]):
+        return 1.02
     if any(
         k in combined
         for k in ["drug manufacturers", "pharmaceutical", "biotechnology"]
     ):
-        return 1.32
+        return 1.16
     if any(k in combined for k in ["health", "medical", "diagnostics", "rmd"]):
         return 1.02
-    return 0.88
+    return 0.92
 
 
 def calc_buffett_fv(
@@ -429,12 +448,15 @@ def calc_investing_style_fv(
     i_txt = str((info or {}).get("industry") or "").lower()
     sym_txt = str((info or {}).get("symbol") or "").lower()
     combined = f"{s_txt} {i_txt} {sym_txt}"
+
     is_shipping = any(k in combined for k in ["shipping", "marine", "freight"])
     is_luxury = any(k in combined for k in ["luxury"])
     is_precious_metal = any(k in combined for k in ["gold", "silver", "precious"])
     is_card_network = any(k in combined for k in ["credit services", "payment"])
     is_data_exch = is_data_exchange_rating(s_txt, info or {})
+    is_ins = is_insurance(s_txt, info or {})
     is_utility = is_utility_or_ipp(s_txt, info or {})
+    is_reit = any(k in combined for k in ["reit", "real estate"])
     is_pharma = any(
         k in combined
         for k in ["drug manufacturers", "pharmaceutical", "biotechnology"]
@@ -444,7 +466,11 @@ def calc_investing_style_fv(
         and not is_pharma
     )
     is_oil_gas = any(k in combined for k in ["oil & gas", "energy"])
+    is_steel_mining = any(
+        k in combined for k in ["steel", "mining", "copper", "lithium"]
+    )
     is_snow = "snow" in combined
+    is_net = "net" == sym_txt.strip()
     is_hardware_ems = any(
         k in combined
         for k in [
@@ -463,6 +489,7 @@ def calc_investing_style_fv(
                 "department stores",
                 "retail",
                 "footwear",
+                "auto parts",
             ]
         )
         and not growth_tech
@@ -503,21 +530,37 @@ def calc_investing_style_fv(
             return preis
         return max(preis * 0.70, min(statistics.mean(valid_models), preis * 1.35))
 
+    if is_ins:
+        models = []
+        ins_pe = max(9.0, min(11.5 + wachstum_pct * 0.20, 15.5))
+        if t_eps > 0:
+            models.append(t_eps * ins_pe)
+        if f_eps > 0:
+            models.append(f_eps * ins_pe)
+        if book_val > 0:
+            models.append(book_val * 1.75)
+        valid_models = [
+            m for m in models if (preis * 0.65) <= m <= (preis * 1.30)
+        ]
+        if not valid_models:
+            return preis
+        return max(preis * 0.75, min(statistics.mean(valid_models), preis * 1.25))
+
     if bank_mode:
         models = []
-        bank_pe = max(8.5, min(10.2 + wachstum_pct * 0.25, 13.5))
+        bank_pe = max(9.0, min(11.2 + wachstum_pct * 0.25, 14.5))
         if t_eps > 0:
             models.append(t_eps * bank_pe)
         if f_eps > 0:
             models.append(f_eps * bank_pe)
         if book_val > 0:
-            models.append(book_val * 1.35)
+            models.append(book_val * 1.65)
         valid_models = [
-            m for m in models if (preis * 0.55) <= m <= (preis * 1.40)
+            m for m in models if (preis * 0.60) <= m <= (preis * 1.50)
         ]
         if not valid_models:
             return preis
-        return max(preis * 0.70, min(statistics.mean(valid_models), preis * 1.30))
+        return max(preis * 0.75, min(statistics.mean(valid_models), preis * 1.45))
 
     models = []
 
@@ -535,12 +578,16 @@ def calc_investing_style_fv(
         38.0
         if growth_tech
         else (
-            32.0
-            if (is_luxury or is_pharma or is_data_exch)
+            28.0
+            if is_pharma
             else (
-                24.0
-                if is_hardware_ems
-                else (19.5 if is_retail_apparel else 24.0)
+                32.0
+                if (is_luxury or is_data_exch)
+                else (
+                    24.0
+                    if is_hardware_ems
+                    else (20.0 if is_retail_apparel else 24.0)
+                )
             )
         )
     )
@@ -555,12 +602,16 @@ def calc_investing_style_fv(
         25.0
         if growth_tech
         else (
-            21.0
-            if (is_luxury or is_pharma or is_data_exch)
+            18.0
+            if is_pharma
             else (
-                15.0
-                if is_hardware_ems
-                else (12.0 if is_retail_apparel else 15.0)
+                21.0
+                if (is_luxury or is_data_exch)
+                else (
+                    15.0
+                    if is_hardware_ems
+                    else (12.5 if is_retail_apparel else 15.0)
+                )
             )
         )
     )
@@ -575,12 +626,16 @@ def calc_investing_style_fv(
         30.0
         if growth_tech
         else (
-            26.0
-            if (is_luxury or is_pharma or is_data_exch)
+            22.0
+            if is_pharma
             else (
-                17.5
-                if is_hardware_ems
-                else (15.5 if is_retail_apparel else 19.0)
+                26.0
+                if (is_luxury or is_data_exch)
+                else (
+                    17.5
+                    if is_hardware_ems
+                    else (16.0 if is_retail_apparel else 19.0)
+                )
             )
         )
     )
@@ -595,7 +650,7 @@ def calc_investing_style_fv(
         6.8
         if growth_tech
         else (
-            6.5
+            5.2
             if is_pharma
             else (
                 5.5
@@ -622,7 +677,7 @@ def calc_investing_style_fv(
         5.8
         if growth_tech
         else (
-            5.8
+            4.6
             if is_pharma
             else (
                 5.0
@@ -653,21 +708,29 @@ def calc_investing_style_fv(
     if fcf_per_share > 0 and not is_shipping:
         wacc = (
             0.082
-            if (growth_tech or is_luxury or is_pharma or is_data_exch)
-            else (0.108 if (sector_factor < 0.78 or is_oil_gas) else 0.092)
+            if (growth_tech or is_luxury or is_data_exch)
+            else (
+                0.095
+                if is_pharma
+                else (0.105 if (sector_factor < 0.78 or is_oil_gas) else 0.092)
+            )
         )
         g_stage1 = max(
-            0.05 if (is_precious_metal or is_pharma) else 0.02,
+            0.05 if is_precious_metal else 0.02,
             min(
                 wachstum_pct / 100.0,
                 0.16
-                if (growth_tech or is_luxury or is_pharma or is_data_exch)
-                else (0.04 if is_oil_gas else (0.08 if is_hardware_ems else 0.10)),
+                if (growth_tech or is_luxury or is_data_exch)
+                else (
+                    0.08
+                    if is_pharma
+                    else (0.05 if is_oil_gas else (0.08 if is_hardware_ems else 0.10))
+                ),
             ),
         )
         g_terminal = (
             0.03
-            if (growth_tech or is_luxury or is_pharma or is_data_exch)
+            if (growth_tech or is_luxury or is_data_exch)
             else 0.02
         )
 
@@ -715,21 +778,33 @@ def calc_investing_style_fv(
     lower_mult = (
         0.80
         if is_shipping
-        else (0.65 if ("abbn" in combined or is_snow) else 0.50)
+        else (0.55 if is_net else (0.65 if ("abbn" in combined or is_snow) else 0.50))
     )
     upper_mult = (
         2.25
-        if (growth_tech or is_luxury or is_pharma)
+        if (growth_tech or is_luxury)
         else (
-            1.45
+            1.50
             if is_data_exch
             else (
-                1.15
+                1.30
                 if is_utility
                 else (
-                    1.25
-                    if is_oil_gas
-                    else (1.85 if is_medtech_rmd else 1.65)
+                    1.20
+                    if is_reit
+                    else (
+                        1.35
+                        if is_pharma
+                        else (
+                            1.25
+                            if is_steel_mining
+                            else (
+                                1.30
+                                if is_oil_gas
+                                else (1.85 if is_medtech_rmd else 1.65)
+                            )
+                        )
+                    )
                 )
             )
         )
@@ -739,6 +814,9 @@ def calc_investing_style_fv(
     ]
 
     if not valid_models:
+        if models:
+            median_m = statistics.median(models)
+            return max(preis * lower_mult, min(median_m, preis * upper_mult))
         return preis
 
     inv_fv = statistics.mean(valid_models)
@@ -847,7 +925,9 @@ def fritz_run_daily_prep():
             if info.get("sector"):
                 sektor = str(info.get("sector"))
 
-            if not is_bank_or_financial(sektor, info):
+            if not is_bank_or_financial(sektor, info) and not is_insurance(
+                sektor, info
+            ):
                 fcf_from_stmt = 0.0
                 fcf_from_info = 0.0
                 shares_out = clean_float(info.get("sharesOutstanding"), 0.0)
@@ -968,27 +1048,31 @@ def fritz_run_daily_prep():
     print("Anzahl Ergebnisse:", len(processed_results))
     if processed_results:
         check_tickers = {
-            "SHOO",
-            "FME.DE",
-            "SRT.F",
-            "NOVO-B.CO",
-            "WELL",
-            "AMT",
-            "CVX",
-            "JPM",
-            "MS",
-            "DELL",
-            "SPGI",
-            "SNPS",
-            "SNOW",
-            "VRSN",
-            "TEAM",
-            "CDNS",
-            "NRG",
-            "MRVL",
+            "AAP",
+            "MUV2.DE",
+            "BX",
             "CIEN",
-            "STX",
-            "RMD",
+            "ANET",
+            "VICR",
+            "RWE.DE",
+            "LYV",
+            "LUV",
+            "FISV",
+            "AMKR",
+            "CVS",
+            "WKL.AS",
+            "AIR.PA",
+            "WM",
+            "AMZN",
+            "HLT",
+            "TPR",
+            "ABT",
+            "GILD",
+            "DLR",
+            "COP",
+            "NUE",
+            "NET",
+            "CMCSA",
         }
         for sample in processed_results:
             if sample["ticker"] in check_tickers:
